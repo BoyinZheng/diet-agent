@@ -16,15 +16,17 @@
     "creatine_daily_target_g": 5
   },
   "targets": {
-    "initialized": false,
-    "calories_kcal": null,
-    "protein_g": null,
-    "fat_g": null,
-    "carbs_g": null,
-    "estimated_tdee_kcal": null,
-    "baseline_weight_kg": null,
-    "baseline_body_fat_pct": null,
-    "updated_at": null,
-    "note": "首次同步康乐达体重/体脂率后自动按 Katch-McArdle 公式初始化；后续调整须经用户确认"
+    "initialized": true,
+    "calories_kcal": 2850,
+    "protein_g": 130,
+    "fat_g": 58,
+    "carbs_g": 452,
+    "estimated_tdee_kcal": 2600,
+    "bmr_kcal": 1678,
+    "formula": "Katch-McArdle (LBM=60.5kg)",
+    "baseline_weight_kg": 72.5,
+    "baseline_body_fat_pct": 16.5,
+    "updated_at": "2026-12-27",
+    "note": "由 Katch-McArdle (LBM=60.5kg) 初始化（阶段: bulk，盈余/缺口: +250 kcal）"
   }
 }
