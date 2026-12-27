@@ -1,7 +1,7 @@
-"""Upsert body metrics (weight & body fat %) into data/body_metrics.csv.
+"""Upsert single or batch body metrics (weight & body fat %) into data/body_metrics.csv.
 
-Designed for GitHub Actions (triggered by iOS Shortcuts reading Apple Health
-from 康乐达日记/TANITA) as well as manual CLI updates.
+Supports single-day CLI args as well as --records-json for batch importing
+multiple days extracted from a 康乐达日记 history screenshot.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import Any
 
 from common import (
     BODY_METRICS_HEADERS,
@@ -28,7 +29,6 @@ def normalize_body_fat(raw: str | float | None) -> float | None:
     val = parse_flexible_float(raw)
     if val is None:
         return None
-    # Apple Health / Shortcuts often exports body fat percentage as a fraction (e.g. 0.165)
     if 0.0 < val < 1.0:
         val *= 100.0
     if not (3.0 <= val <= 60.0):
@@ -45,67 +45,99 @@ def normalize_weight(raw: str | float | None) -> float:
     return round(val, 2)
 
 
-def sync_metrics(
-    date_raw: str | None,
-    weight_raw: str | float | None,
-    body_fat_raw: str | float | None,
-    source: str = "apple_health_tanita",
-) -> dict:
-    day = parse_flexible_date(date_raw)
-    weight_kg = normalize_weight(weight_raw)
-    body_fat_pct = normalize_body_fat(body_fat_raw)
+def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_screenshot") -> dict[str, Any]:
+    if not records:
+        raise ValueError("记录列表不能为空")
+
     recorded_at = now_beijing().isoformat(timespec="seconds")
-
     rows = read_csv_rows(BODY_METRICS_PATH)
-    by_date: dict[str, dict] = {}
-    for r in rows:
-        if r.get("date"):
-            by_date[r["date"]] = r
+    by_date: dict[str, dict[str, str]] = {r["date"]: r for r in rows if r.get("date")}
 
-    prev = by_date.get(day)
-    # Preserve existing body_fat_pct on the same day if a weight-only update arrives
-    if body_fat_pct is None and prev and prev.get("body_fat_pct"):
-        body_fat_pct = float(prev["body_fat_pct"])
+    inserted = 0
+    updated = 0
+    processed: list[dict[str, str]] = []
 
-    action = "updated" if day in by_date else "inserted"
-    by_date[day] = {
-        "date": day,
-        "weight_kg": f"{weight_kg:.2f}",
-        "body_fat_pct": f"{body_fat_pct:.2f}" if body_fat_pct is not None else "",
-        "source": (source or "apple_health_tanita").strip(),
-        "recorded_at": recorded_at,
-    }
+    for item in records:
+        day = parse_flexible_date(item.get("date"))
+        weight_kg = normalize_weight(item.get("weight_kg"))
+        body_fat_pct = normalize_body_fat(item.get("body_fat_pct"))
+        source = str(item.get("source") or default_source).strip()
+
+        prev = by_date.get(day)
+        if body_fat_pct is None and prev and prev.get("body_fat_pct"):
+            body_fat_pct = float(prev["body_fat_pct"])
+
+        if day in by_date:
+            updated += 1
+        else:
+            inserted += 1
+
+        row = {
+            "date": day,
+            "weight_kg": f"{weight_kg:.2f}",
+            "body_fat_pct": f"{body_fat_pct:.2f}" if body_fat_pct is not None else "",
+            "source": source,
+            "recorded_at": recorded_at,
+        }
+        by_date[day] = row
+        processed.append(row)
 
     sorted_rows = [by_date[k] for k in sorted(by_date.keys())]
     write_csv_rows(BODY_METRICS_PATH, BODY_METRICS_HEADERS, sorted_rows)
 
+    # Auto-initialize Katch-McArdle baseline once using the latest chronological record
     profile_initialized = False
     profile = load_profile()
-    if not profile.get("targets", {}).get("initialized", False):
-        profile["targets"] = compute_baseline_targets(profile, weight_kg, body_fat_pct)
+    if not profile.get("targets", {}).get("initialized", False) and sorted_rows:
+        latest = sorted_rows[-1]
+        latest_w = float(latest["weight_kg"])
+        latest_bf = float(latest["body_fat_pct"]) if latest.get("body_fat_pct") else None
+        profile["targets"] = compute_baseline_targets(profile, latest_w, latest_bf)
         save_profile(profile)
         profile_initialized = True
 
     return {
         "ok": True,
-        "action": action,
-        "record": by_date[day],
+        "inserted": inserted,
+        "updated": updated,
+        "total_body_records": len(sorted_rows),
+        "processed": processed,
+        "latest_record": sorted_rows[-1] if sorted_rows else None,
         "profile_baseline_initialized": profile_initialized,
         "targets": profile.get("targets"),
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="同步体重与体脂率到 data/body_metrics.csv")
-    parser.add_argument("--date", default="", help="日期 YYYY-MM-DD（默认北京时间今天）")
-    parser.add_argument("--weight", required=True, help="体重 (kg)")
-    parser.add_argument("--body-fat", default="", help="体脂率（支持 16.5 或 0.165）")
-    parser.add_argument("--source", default="apple_health_tanita", help="数据来源")
+    parser = argparse.ArgumentParser(description="写入单条或批量体重与体脂率到 data/body_metrics.csv")
+    parser.add_argument("--records-json", default="", help="JSON 数组，每项含 date/weight_kg/body_fat_pct")
+    parser.add_argument("--date", default="", help="单条日期 YYYY-MM-DD（默认今天北京时间）")
+    parser.add_argument("--weight", default="", help="单条体重 (kg)")
+    parser.add_argument("--body-fat", default="", help="单条体脂率（支持 16.5 或 0.165）")
+    parser.add_argument("--source", default="tanita_screenshot", help="数据来源标识")
     args = parser.parse_args()
 
     try:
-        result = sync_metrics(args.date, args.weight, args.body_fat, args.source)
-    except ValueError as exc:
+        if args.records_json:
+            items = json.loads(args.records_json)
+            if not isinstance(items, list):
+                raise ValueError("--records-json 必须是 JSON 数组")
+            result = sync_batch(items, default_source=args.source)
+        elif args.weight:
+            result = sync_batch(
+                [
+                    {
+                        "date": args.date,
+                        "weight_kg": args.weight,
+                        "body_fat_pct": args.body_fat,
+                        "source": args.source,
+                    }
+                ],
+                default_source=args.source,
+            )
+        else:
+            raise ValueError("请提供 --records-json 或 --weight")
+    except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)
 

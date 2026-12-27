@@ -1,6 +1,6 @@
 ---
 name: diet-logger
-description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌酸、计算每日营养缺口及基于体重/体脂趋势的增肌饮食指导。当用户发来餐食照片、营养成分表照片、报餐文字、补剂打卡、修正记录或要求饮食复盘时使用。
+description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌酸、识别康乐达体脂秤截图批量入库、计算每日营养缺口及基于体重/体脂趋势的增肌饮食指导。当用户发来餐食照片、营养成分表照片、康乐达截图、报餐文字、补剂打卡、修正记录或要求饮食复盘时使用。
 ---
 
 # Diet Logger 饮食记录与增肌指导 Skill
@@ -9,6 +9,7 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌�
 
 - 用户发来**餐食照片**或**文字描述**（例如“午饭吃这个，米饭吃了一半”）
 - 用户发来**营养成分表 / 配料表照片**（如蛋白粉、零食、饮料、便利店便当）
+- 用户发来**康乐达日记体重/体脂截图**（单次称重图或历史记录列表图）
 - 用户报备**蛋白粉、肌酸**等补剂
 - 用户事后**修正某顿记录**（如“刚才那顿米饭只吃了一半”）
 - 用户要求**今日汇总**或**周度趋势复盘与热量目标调整**
@@ -40,7 +41,7 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌�
 - 直接按画面给出你的**最佳分量估计（克）**，不要列出“不确定项”，不要让用户重拍。
 - **成品中餐拆解规则**：将一盘中餐炒菜/外卖/食堂菜拆成**「主料 + 配料 + 烹调用油/酱汁」**三部分分别估重。
   - 参考基准：清炒/白灼菜估油 `5–8g`；普通家常/食堂炒菜估油 `12–18g`；重油外卖/干锅/红烧/麻辣烫红油估油 `20–30g`；浓糖醋/红烧勾芡额外估白糖/淀粉 `8–15g`。
-  - **生重 vs 熟重铁律**：照片里看到的米饭、面条、煮/炒肉都是**熟重**！查表时务必匹配熟食条目（例如熟米饭约 `116 kcal/100g`，绝不能拿生大米 `346 kcal/100g` 乘以熟饭克重；若数据库只有生肉条目，肉类熟重约相当于生重 × `1.3` 折算，必须在备注写明）。
+  - **生重 vs 熟重铁律**：照片里看到的米饭、面条、煮/炒肉都是**熟重**！查表时务必匹配熟食条目（例如熟米饭约 `118 kcal/100g`，绝不能拿生大米 `345 kcal/100g` 乘以熟饭克重；若数据库只有生肉条目，肉类熟重约相当于生重 × `1.3` 折算，必须在备注写明）。
 - **肌酸识别**：如果用户提到“喝了肌酸 / 吃了 5g 肌酸”，顺手调用 `log_meal.py --creatine 5` 打卡。
 
 ### 第 2 步：严格执行三级权威查表（禁止凭记忆编造每 100g 数值）
@@ -62,8 +63,8 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌�
 
 ```bash
 python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-json '[
-  {"food_name":"熟米饭","grams":200,"kcal_100g":116,"protein_100g":2.6,"fat_100g":0.3,"carbs_100g":25.9,"fiber_100g":0.3,"source_tier":"tier2_cfcd","note":"一中碗"},
-  {"food_name":"去皮鸡胸肉(熟折算)","grams":150,"kcal_100g":165,"protein_100g":31,"fat_100g":3.6,"carbs_100g":0,"fiber_100g":0,"source_tier":"tier2_cfcd","note":"按生重195g折算"},
+  {"food_name":"熟米饭","grams":200,"kcal_100g":118,"protein_100g":2.6,"fat_100g":0.3,"carbs_100g":26.2,"fiber_100g":0.2,"source_tier":"tier2_cfcd","note":"一中碗"},
+  {"food_name":"去皮鸡胸肉(熟折算)","grams":150,"kcal_100g":153,"protein_100g":32,"fat_100g":2.5,"carbs_100g":0.8,"fiber_100g":0,"source_tier":"tier2_cfcd","note":"按生重195g折算"},
   {"food_name":"烹调用植物油","grams":15,"kcal_100g":899,"protein_100g":0,"fat_100g":99.9,"carbs_100g":0,"fiber_100g":0,"source_tier":"tier2_cfcd","note":"外卖炒菜估油"}
 ]'
 ```
@@ -72,7 +73,7 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
   ```bash
   python .agents/skills/diet-logger/scripts/log_meal.py --creatine 5 --note "练后"
   ```
-- 事后修正上一条或某日某项记录时（先用 `--show-today` 查看行号，再用 `--update-row` 或 `--delete-row`）：
+- 事后修正记录时（先用 `--show-date` 查看行号，再用 `--update-row` 或 `--delete-row`）：
   ```bash
   python .agents/skills/diet-logger/scripts/log_meal.py --show-date 2026-12-27
   python .agents/skills/diet-logger/scripts/log_meal.py --update-row 1 --grams 100 --note "米饭吃了一半"
@@ -93,11 +94,32 @@ git push
 直接引用 `log_meal.py` 输出的精确数值（禁止自行心算）：
 1. **本餐拆解**：逐项列出菜品/估重/热量/蛋白/脂肪/碳水，以及本餐小计。
 2. **今日累计与缺口**：已摄入 vs 目标值（热量、蛋白质、脂肪、碳水）及剩余缺口。
-3. **下顿建议**：结合当前增肌目标给出 1–2 句可执行建议（例如蛋白差多少、碳水该怎么补、脂肪是否偏高需清淡）；若当前为北京时间 18:00 以后且 `creatine_logged` 为 `false`，顺嘴提醒补吃今日肌酸。
+3. **下顿建议**：结合当前增肌目标给出 1–2 句可执行建议；若当前为北京时间 18:00 以后且 `creatine_done` 为 `false`，顺嘴提醒补吃今日肌酸。
 
 ---
 
-## 工作流 3：周复盘与目标校准（仅在用户确认后才改目标）
+## 工作流 3：收到康乐达日记体重/体脂截图（单条或批量入库）
+
+1. 从截图中识别出全部有效记录的**日期（`YYYY-MM-DD`）、体重（`weight_kg`）、体脂率（`body_fat_pct`，无则留空）**。
+   - 若同一天有多条称重，优先取**早晨空腹**那一条（或按时间最新的一条）。
+2. 调用批量入库脚本（按日期自动去重并排序；若 `config/profile.json` 尚未初始化基线，会自动用最新体重/体脂率算好 Katch-McArdle 增肌目标）：
+   ```bash
+   python .agents/skills/diet-logger/scripts/sync_body_metrics.py --records-json '[
+     {"date":"2026-12-21","weight_kg":72.4,"body_fat_pct":16.5},
+     {"date":"2026-12-27","weight_kg":72.6,"body_fat_pct":16.4}
+   ]'
+   ```
+3. 顺手运行一次 `weekly_review.py` 查看趋势状态（不自动改已有目标），然后提交推送：
+   ```bash
+   git add data/body_metrics.csv config/profile.json
+   git commit -m "log(body): batch import tanita weigh-ins"
+   git push
+   ```
+4. 回复用户：已录入哪几天、最新体重与 7 日均重；若首次初始化了基线则展示新的每日目标；若满 14 天且有调整建议则请用户确认是否应用。
+
+---
+
+## 工作流 4：周复盘与目标校准（仅在用户确认后才改目标）
 
 运行趋势诊断脚本（默认**只读不修改** `config/profile.json`）：
 
@@ -105,7 +127,6 @@ git push
 python .agents/skills/diet-logger/scripts/weekly_review.py
 ```
 
-- 输出内容包含：最新体重/体脂率、7 日滑动平均体重周增速（干净增肌区间 `+0.2% ~ +0.35%/周`）、14–30 天体脂率变化、近 7 日平均摄入与达标率，以及脚本给出的**热量微调建议**。
 - **严禁自动修改目标**！只有当用户明确回复同意调整后，才执行：
   ```bash
   python .agents/skills/diet-logger/scripts/weekly_review.py --apply-suggested

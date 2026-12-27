@@ -1,25 +1,29 @@
 # Diet Agent · 个人云端饮食与增肌追踪仓库
 
-基于 **Google Antigravity (Remote Agents) + GitHub 公开仓库 + iOS 快捷指令 + GitHub Pages** 搭建的零订阅、可编程饮食追踪系统。
+基于 **Google Antigravity (Remote Agents) + GitHub 公开仓库 + GitHub Pages** 搭建的零订阅、零服务器、可编程饮食追踪系统。
 
-## 工作流一览
+- **云端仓库**：https://github.com/BoyinZheng/diet-agent
+- **在线看板**：https://boyinzheng.github.io/diet-agent/
+- **手机端上手指南**：见 [SETUP.md](./SETUP.md)
 
-1. **手机拍照记餐**：在 iOS 端打开 Google Antigravity App（切到 `Remote` 绑定本仓库），直接拍餐食或营养成分表发给 Agent → Agent 按三级食物库查表估算、自动写入 `data/meals/YYYY-MM.csv` 并 `git push`，立刻回复本餐拆解、今日缺口与下顿增肌建议。
-2. **体脂秤无感同步**：百利达体脂秤 → 康乐达日记 → Apple 健康 → iOS 快捷指令（关闭康乐达日记时自动触发）→ GitHub Actions 写入 `data/body_metrics.csv`。
-3. **动态趋势校准**：首次同步体重与体脂率后，自动按 Katch-McArdle 公式初始化干净增肌基准目标；满 14 天后运行 `weekly_review.py`，基于 7 日均重增速给出微调建议，经你确认后更新 `config/profile.json`。
-4. **在线看板**：访问本仓库对应的 GitHub Pages，查看当日热量/蛋白质/脂肪/碳水进度、肌酸打卡与近 30 天体重/体脂趋势。
+## 核心工作流
+
+1. **云端拍照记餐（不依赖电脑开机）**：在 iPhone 上用 Google Antigravity（选 `Remote` 绑定本仓库），发餐食照或配料表照 → Agent 按三级食物库查表估算、自动写入 `data/meals/YYYY-MM.csv` 并 `git push`，返回本餐拆解、今日缺口与下顿增肌建议。
+2. **体脂秤每周 1 张截图批量录入**：每周复盘时截 1 张「康乐达日记」历史记录图发给云端 Agent → 自动批量去重写入 `data/body_metrics.csv`。
+3. **动态趋势校准**：首次录入体重与体脂率后，自动按 Katch-McArdle 公式初始化干净增肌基准目标；满 14 天后由 `weekly_review.py` 基于 7 日均重增速给出微调建议，经你确认后更新 `config/profile.json`。
+4. **在线看板**：打开 GitHub Pages 即可查看当日热量/蛋白质/脂肪/碳水进度、肌酸打卡与近 30 天体重/体脂趋势。
 
 ## 目录结构
 
 - `AGENTS.md`：项目级规则（隐私脱敏红线、自动入账规范、回复格式）
-- `SETUP.md`：康乐达日记 + Apple 健康 + iOS 快捷指令 + Antigravity 手机端配置手册
+- `SETUP.md`：手机端 Google Antigravity 云端环境绑定与日常用法
 - `index.html`：GitHub Pages 静态看板
 - `config/profile.json`：脱敏个人体征与当前每日营养目标
 - `data/my_foods.csv`：一级个人常用库（蛋白粉、补剂、已拍配料表与品牌缓存）
-- `data/body_metrics.csv`：体脂秤同步记录
+- `data/body_metrics.csv`：体重与体脂率记录
 - `data/supplements.csv`：每日肌酸打卡记录
 - `data/meals/YYYY-MM.csv`：按月饮食流水
-- `.agents/skills/diet-logger/`：饮食识别 Skill、清洗后的《中国食物成分表（第 6 版）》本地库及查表/记账/复盘脚本
+- `.agents/skills/diet-logger/`：饮食识别 Skill、清洗后的《中国食物成分表（第 6 版）》1,677 条本地库及查表/记账/复盘脚本
 
 ## 权威数据致谢
 

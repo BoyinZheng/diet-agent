@@ -286,11 +286,11 @@
 
       <div class="card">
         <div class="card-label">
-          <span>最新体态（康乐达同步）</span>
+          <span>最新体态（体脂秤记录）</span>
           <span id="body-date">--</span>
         </div>
         <div class="metric-value" id="weight-val">-- <small style="font-size:14px;font-weight:500;">kg</small></div>
-        <div class="metric-sub" id="body-sub">等待首次同步体重与体脂率</div>
+        <div class="metric-sub" id="body-sub">等待发康乐达截图首次录入体重与体脂率</div>
       </div>
     </section>
 
@@ -493,7 +493,7 @@
       } else {
         document.getElementById("kcal-pct").textContent = "--";
         document.getElementById("protein-pct").textContent = "--";
-        document.getElementById("kcal-sub").textContent = "目标未初始化（同步康乐达后自动计算）";
+        document.getElementById("kcal-sub").textContent = "目标未初始化（录入首次体重/体脂后自动计算）";
         document.getElementById("protein-sub").textContent = "待初始化目标";
         document.getElementById("cf-sub").textContent = "碳水 / 脂肪（g）";
       }
@@ -524,7 +524,7 @@
       } else {
         document.getElementById("body-date").textContent = "未同步";
         document.getElementById("weight-val").innerHTML = `-- <small style="font-size:14px;font-weight:500;">kg</small>`;
-        document.getElementById("body-sub").textContent = "等待康乐达日记通过快捷指令首次同步";
+        document.getElementById("body-sub").textContent = "发一张康乐达历史截图给云端 Agent 即可批量录入";
       }
 
       // Meal table
