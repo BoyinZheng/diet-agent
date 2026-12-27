@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Diet Agent · 饮食与体态看板</title>
+  <style>
+    :root {
+      --bg: #f6f7f5;
+      --surface: #ffffff;
+      --surface-muted: #f0f2ee;
+      --border: #e3e6df;
+      --text: #181c18;
+      --text-muted: #5c655d;
+      --accent: #1d6f42;
+      --accent-soft: #e6f4ec;
+      --protein: #2563eb;
+      --fat: #d97706;
+      --carbs: #0d9488;
+      --danger: #dc2626;
+      --radius: 14px;
+      --shadow: 0 1px 2px rgba(24, 28, 24, 0.05), 0 6px 20px rgba(24, 28, 24, 0.04);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 24px 16px 56px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+
+    .title-group h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 2px 0 0;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .badge.warn {
+      background: #fef3c7;
+      color: #b45309;
+    }
+
+    input[type="date"], button {
+      font: inherit;
+      font-size: 13px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    button:hover { background: var(--surface-muted); }
+
+    .grid-top {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+
+    .grid-charts {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+
+    @media (max-width: 860px) {
+      .grid-top { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-charts { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 520px) {
+      .grid-top { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .card-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+
+    .metric-value {
+      font-size: 28px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+    }
+
+    .metric-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 6px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bar-track {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      margin-top: 10px;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+
+    .section-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0 0 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .chart-wrap {
+      position: relative;
+      height: 250px;
+    }
+
+    .empty-state {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      min-height: 120px;
+      color: var(--text-muted);
+      font-size: 13px;
+      text-align: center;
+      padding: 16px;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      background: #fafbf9;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 9px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    td.num, th.num { text-align: right; }
+
+    .meal-tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface-muted);
+      color: var(--text-muted);
+    }
+
+    .table-scroll { overflow-x: auto; }
+
+    footer {
+      margin-top: 24px;
+      font-size: 12px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="title-group">
+        <h1>Diet Agent · 饮食与体态看板</h1>
+        <p class="subtitle" id="profile-summary">正在加载配置与数据...</p>
+      </div>
+      <div class="controls">
+        <span class="badge" id="phase-badge">增肌期</span>
+        <span class="badge warn" id="creatine-badge">肌酸: --</span>
+        <input type="date" id="date-picker" aria-label="选择日期" />
+        <button id="refresh-btn" type="button">刷新数据</button>
+      </div>
+    </header>
+
+    <section class="grid-top">
+      <div class="card">
+        <div class="card-label">
+          <span>当日热量</span>
+          <span id="kcal-pct">--</span>
+        </div>
+        <div class="metric-value" id="kcal-val">0 <small style="font-size:14px;font-weight:500;">kcal</small></div>
+        <div class="bar-track"><div class="bar-fill" id="kcal-bar" style="width:0%;background:var(--accent);"></div></div>
+        <div class="metric-sub" id="kcal-sub">目标未初始化</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">
+          <span>蛋白质</span>
+          <span id="protein-pct">--</span>
+        </div>
+        <div class="metric-value" id="protein-val">0 <small style="font-size:14px;font-weight:500;">g</small></div>
+        <div class="bar-track"><div class="bar-fill" id="protein-bar" style="width:0%;background:var(--protein);"></div></div>
+        <div class="metric-sub" id="protein-sub">--</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">
+          <span>碳水 / 脂肪</span>
+          <span id="macro-ratio">--</span>
+        </div>
+        <div class="metric-value" id="cf-val">0 / 0 <small style="font-size:14px;font-weight:500;">g</small></div>
+        <div class="bar-track"><div class="bar-fill" id="carbs-bar" style="width:0%;background:var(--carbs);"></div></div>
+        <div class="metric-sub" id="cf-sub">--</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">
+          <span>最新体态（康乐达同步）</span>
+          <span id="body-date">--</span>
+        </div>
+        <div class="metric-value" id="weight-val">-- <small style="font-size:14px;font-weight:500;">kg</small></div>
+        <div class="metric-sub" id="body-sub">等待首次同步体重与体脂率</div>
+      </div>
+    </section>
+
+    <section class="grid-charts">
+      <div class="card">
+        <h2 class="section-title">
+          <span>近 30 天热量与蛋白质趋势</span>
+          <span style="font-size:12px;font-weight:400;color:var(--text-muted);" id="diet-30d-meta"></span>
+        </h2>
+        <div class="chart-wrap" id="diet-chart-box">
+          <canvas id="dietChart"></canvas>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">
+          <span>近 30 天体重（含 7 日均线）与体脂率</span>
+          <span style="font-size:12px;font-weight:400;color:var(--text-muted);" id="body-30d-meta"></span>
+        </h2>
+        <div class="chart-wrap" id="body-chart-box">
+          <canvas id="bodyChart"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="section-title">
+        <span id="meal-table-title">当日饮食流水</span>
+        <span style="font-size:12px;font-weight:400;color:var(--text-muted);" id="meal-count">0 条记录</span>
+      </h2>
+      <div class="table-scroll" id="meal-table-container">
+        <div class="empty-state">当日暂无饮食记录。在手机端 Antigravity 发一张餐食照片即可自动入账。</div>
+      </div>
+    </section>
+
+    <footer>
+      数据来源：本仓库 <code>data/</code> 与 <code>config/profile.json</code>（纯静态直读，零后端）
+    </footer>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script>
+    const MEAL_LABELS = {
+      breakfast: "早餐",
+      lunch: "午餐",
+      dinner: "晚餐",
+      snack: "加餐"
+    };
+
+    const PHASE_LABELS = {
+      bulk: "增肌期 · Lean Bulk",
+      cut: "减脂期 · Cut",
+      maintain: "维持/重组期"
+    };
+
+    let dietChartInstance = null;
+    let bodyChartInstance = null;
+    let state = {
+      profile: null,
+      meals: [],
+      bodyMetrics: [],
+      supplements: []
+    };
+
+    function getBeijingToday() {
+      const now = new Date();
+      const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+      const bj = new Date(utc + 8 * 3600000);
+      return bj.toISOString().slice(0, 10);
+    }
+
+    function shiftDate(dateStr, deltaDays) {
+      const [y, m, d] = dateStr.split("-").map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+      return dt.toISOString().slice(0, 10);
+    }
+
+    function parseCSV(text) {
+      const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(l => l.trim().length > 0);
+      if (lines.length < 2) return [];
+      const parseLine = (line) => {
+        const res = [];
+        let cur = "";
+        let inQuotes = false;
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') { cur += '"'; i++; }
+            else { inQuotes = !inQuotes; }
+          } else if (ch === "," && !inQuotes) {
+            res.push(cur);
+            cur = "";
+          } else {
+            cur += ch;
+          }
+        }
+        res.push(cur);
+        return res;
+      };
+      const headers = parseLine(lines[0]).map(h => h.trim());
+      return lines.slice(1).map(line => {
+        const vals = parseLine(line);
+        const obj = {};
+        headers.forEach((h, i) => { obj[h] = (vals[i] ?? "").trim(); });
+        return obj;
+      });
+    }
+
+    async function fetchTextOptional(url) {
+      try {
+        const res = await fetch(`${url}?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) return "";
+        return await res.text();
+      } catch {
+        return "";
+      }
+    }
+
+    async function fetchJsonOptional(url) {
+      try {
+        const res = await fetch(`${url}?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    }
+
+    function getRecentMonths(anchorDate) {
+      const months = new Set();
+      for (let i = 0; i <= 35; i += 10) {
+        months.add(shiftDate(anchorDate, -i).slice(0, 7));
+      }
+      months.add(anchorDate.slice(0, 7));
+      return Array.from(months).sort();
+    }
+
+    async function loadAllData(anchorDate) {
+      const months = getRecentMonths(anchorDate);
+      const [profile, bodyTxt, supTxt, ...mealTexts] = await Promise.all([
+        fetchJsonOptional("./config/profile.json"),
+        fetchTextOptional("./data/body_metrics.csv"),
+        fetchTextOptional("./data/supplements.csv"),
+        ...months.map(ym => fetchTextOptional(`./data/meals/${ym}.csv`))
+      ]);
+
+      state.profile = profile;
+      state.bodyMetrics = parseCSV(bodyTxt).filter(r => r.date && r.weight_kg).sort((a, b) => a.date.localeCompare(b.date));
+      state.supplements = parseCSV(supTxt).filter(r => r.date);
+      state.meals = mealTexts.flatMap(t => parseCSV(t)).filter(r => r.date);
+    }
+
+    function render(selectedDate) {
+      const profile = state.profile;
+      const targets = profile?.targets || {};
+      const goal = profile?.goal || {};
+
+      document.getElementById("phase-badge").textContent = PHASE_LABELS[goal.phase] || "饮食追踪";
+      if (profile?.user) {
+        const u = profile.user;
+        const tStr = targets.initialized
+          ? `每日目标 ${targets.calories_kcal} kcal（蛋白 ${targets.protein_g}g / 脂肪 ${targets.fat_g}g / 碳水 ${targets.carbs_g}g）`
+          : "等待首次体脂秤同步后自动计算每日热量与宏量目标";
+        document.getElementById("profile-summary").textContent = `身高 ${u.height_cm}cm · ${tStr}`;
+      }
+
+      // Day meals
+      const dayMeals = state.meals.filter(m => m.date === selectedDate);
+      const sum = (k) => dayMeals.reduce((acc, r) => acc + (parseFloat(r[k]) || 0), 0);
+      const kcal = sum("calories_kcal");
+      const protein = sum("protein_g");
+      const fat = sum("fat_g");
+      const carbs = sum("carbs_g");
+
+      document.getElementById("kcal-val").innerHTML = `${kcal.toFixed(0)} <small style="font-size:14px;font-weight:500;">kcal</small>`;
+      document.getElementById("protein-val").innerHTML = `${protein.toFixed(1)} <small style="font-size:14px;font-weight:500;">g</small>`;
+      document.getElementById("cf-val").innerHTML = `${carbs.toFixed(0)} / ${fat.toFixed(0)} <small style="font-size:14px;font-weight:500;">g</small>`;
+
+      if (targets.initialized && targets.calories_kcal) {
+        const kcalPct = Math.min(100, Math.round((kcal / targets.calories_kcal) * 100));
+        const proPct = Math.min(100, Math.round((protein / targets.protein_g) * 100));
+        const carbPct = Math.min(100, Math.round((carbs / targets.carbs_g) * 100));
+        document.getElementById("kcal-pct").textContent = `${kcalPct}%`;
+        document.getElementById("kcal-bar").style.width = `${kcalPct}%`;
+        const remKcal = targets.calories_kcal - kcal;
+        document.getElementById("kcal-sub").textContent = remKcal >= 0
+          ? `目标 ${targets.calories_kcal} kcal · 还差 ${remKcal.toFixed(0)} kcal`
+          : `目标 ${targets.calories_kcal} kcal · 超出 ${Math.abs(remKcal).toFixed(0)} kcal`;
+
+        document.getElementById("protein-pct").textContent = `${proPct}%`;
+        document.getElementById("protein-bar").style.width = `${proPct}%`;
+        const remP = targets.protein_g - protein;
+        document.getElementById("protein-sub").textContent = remP >= 0
+          ? `目标 ${targets.protein_g}g · 还差 ${remP.toFixed(1)}g`
+          : `目标 ${targets.protein_g}g · 已超额 +${Math.abs(remP).toFixed(1)}g`;
+
+        document.getElementById("macro-ratio").textContent = `碳水 ${carbPct}%`;
+        document.getElementById("carbs-bar").style.width = `${carbPct}%`;
+        document.getElementById("cf-sub").textContent = `目标 碳水 ${targets.carbs_g}g / 脂肪 ${targets.fat_g}g`;
+      } else {
+        document.getElementById("kcal-pct").textContent = "--";
+        document.getElementById("protein-pct").textContent = "--";
+        document.getElementById("kcal-sub").textContent = "目标未初始化（同步康乐达后自动计算）";
+        document.getElementById("protein-sub").textContent = "待初始化目标";
+        document.getElementById("cf-sub").textContent = "碳水 / 脂肪（g）";
+      }
+
+      // Creatine badge
+      const sup = state.supplements.find(s => s.date === selectedDate);
+      const creatineG = parseFloat(sup?.creatine_g) || 0;
+      const creatineTarget = goal.creatine_daily_target_g || 5;
+      const cBadge = document.getElementById("creatine-badge");
+      if (creatineG >= creatineTarget) {
+        cBadge.textContent = `肌酸 ${creatineG.toFixed(0)}g ✓`;
+        cBadge.className = "badge";
+      } else {
+        cBadge.textContent = creatineG > 0 ? `肌酸 ${creatineG.toFixed(1)}/${creatineTarget}g` : "肌酸未打卡";
+        cBadge.className = "badge warn";
+      }
+
+      // Body metrics card
+      if (state.bodyMetrics.length > 0) {
+        const latest = state.bodyMetrics[state.bodyMetrics.length - 1];
+        const w = parseFloat(latest.weight_kg);
+        const bf = latest.body_fat_pct ? `${parseFloat(latest.body_fat_pct).toFixed(1)}%` : "未测";
+        const last7 = state.bodyMetrics.slice(-7).map(r => parseFloat(r.weight_kg));
+        const avg7 = last7.reduce((a, b) => a + b, 0) / last7.length;
+        document.getElementById("body-date").textContent = latest.date;
+        document.getElementById("weight-val").innerHTML = `${w.toFixed(1)} <small style="font-size:14px;font-weight:500;">kg</small>`;
+        document.getElementById("body-sub").textContent = `体脂 ${bf} · 近${last7.length}次均重 ${avg7.toFixed(2)} kg`;
+      } else {
+        document.getElementById("body-date").textContent = "未同步";
+        document.getElementById("weight-val").innerHTML = `-- <small style="font-size:14px;font-weight:500;">kg</small>`;
+        document.getElementById("body-sub").textContent = "等待康乐达日记通过快捷指令首次同步";
+      }
+
+      // Meal table
+      document.getElementById("meal-table-title").textContent = `${selectedDate} 饮食流水`;
+      document.getElementById("meal-count").textContent = `${dayMeals.length} 条记录`;
+      const tableWrap = document.getElementById("meal-table-container");
+      if (dayMeals.length === 0) {
+        tableWrap.innerHTML = `<div class="empty-state">${selectedDate} 暂无饮食记录。在手机端 Antigravity 发一张餐食照片即可自动入账。</div>`;
+      } else {
+        const rowsHtml = dayMeals.map(r => `
+          <tr>
+            <td>${r.time || "--"}</td>
+            <td><span class="meal-tag">${MEAL_LABELS[r.meal_type] || r.meal_type}</span></td>
+            <td><strong>${escapeHtml(r.food_name)}</strong>${r.note ? `<div style="font-size:11px;color:var(--text-muted);">${escapeHtml(r.note)}</div>` : ""}</td>
+            <td class="num">${parseFloat(r.grams || 0).toFixed(0)}g</td>
+            <td class="num"><strong>${parseFloat(r.calories_kcal || 0).toFixed(0)}</strong></td>
+            <td class="num">${parseFloat(r.protein_g || 0).toFixed(1)}g</td>
+            <td class="num">${parseFloat(r.fat_g || 0).toFixed(1)}g</td>
+            <td class="num">${parseFloat(r.carbs_g || 0).toFixed(1)}g</td>
+          </tr>
+        `).join("");
+        tableWrap.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th><th>餐次</th><th>食物</th>
+                <th class="num">分量</th><th class="num">热量(kcal)</th>
+                <th class="num">蛋白</th><th class="num">脂肪</th><th class="num">碳水</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        `;
+      }
+
+      renderCharts(selectedDate, targets);
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[s]));
+    }
+
+    function renderCharts(anchorDate, targets) {
+      if (typeof Chart === "undefined") {
+        document.getElementById("diet-chart-box").innerHTML = `<div class="empty-state">图表库加载失败（请检查网络）</div>`;
+        document.getElementById("body-chart-box").innerHTML = `<div class="empty-state">图表库加载失败（请检查网络）</div>`;
+        return;
+      }
+
+      // 30-day date axis
+      const days = [];
+      for (let i = 29; i >= 0; i--) days.push(shiftDate(anchorDate, -i));
+      const labels = days.map(d => d.slice(5));
+
+      // Diet aggregation
+      const byDay = {};
+      state.meals.forEach(r => {
+        if (!byDay[r.date]) byDay[r.date] = { kcal: 0, protein: 0 };
+        byDay[r.date].kcal += parseFloat(r.calories_kcal) || 0;
+        byDay[r.date].protein += parseFloat(r.protein_g) || 0;
+      });
+
+      const kcalSeries = days.map(d => byDay[d] ? Math.round(byDay[d].kcal) : null);
+      const proteinSeries = days.map(d => byDay[d] ? Number(byDay[d].protein.toFixed(1)) : null);
+      const loggedDays = kcalSeries.filter(v => v !== null).length;
+      document.getElementById("diet-30d-meta").textContent = `已记录 ${loggedDays} 天`;
+
+      if (dietChartInstance) dietChartInstance.destroy();
+      const dietCanvas = document.getElementById("dietChart");
+      const dietDatasets = [
+        {
+          type: "bar",
+          label: "热量 (kcal)",
+          data: kcalSeries,
+          backgroundColor: "rgba(29, 111, 66, 0.25)",
+          borderColor: "#1d6f42",
+          borderWidth: 1,
+          borderRadius: 4,
+          yAxisID: "y"
+        },
+        {
+          type: "line",
+          label: "蛋白质 (g)",
+          data: proteinSeries,
+          borderColor: "#2563eb",
+          backgroundColor: "#2563eb",
+          tension: 0.25,
+          spanGaps: true,
+          pointRadius: 2.5,
+          yAxisID: "y1"
+        }
+      ];
+      if (targets.initialized && targets.calories_kcal) {
+        dietDatasets.push({
+          type: "line",
+          label: "目标热量",
+          data: days.map(() => targets.calories_kcal),
+          borderColor: "rgba(220, 38, 38, 0.55)",
+          borderDash: [5, 5],
+          pointRadius: 0,
+          borderWidth: 1.5,
+          yAxisID: "y"
+        });
+      }
+
+      dietChartInstance = new Chart(dietCanvas, {
+        data: { labels, datasets: dietDatasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: { legend: { position: "bottom", labels: { boxWidth: 10, font: { size: 11 } } } },
+          scales: {
+            y: { position: "left", beginAtZero: true, title: { display: true, text: "kcal" } },
+            y1: { position: "right", beginAtZero: true, grid: { drawOnChartArea: false }, title: { display: true, text: "g" } }
+          }
+        }
+      });
+
+      // Body metrics chart (with 7-day rolling mean)
+      const bodyMap = {};
+      state.bodyMetrics.forEach(r => {
+        bodyMap[r.date] = {
+          w: parseFloat(r.weight_kg),
+          bf: r.body_fat_pct ? parseFloat(r.body_fat_pct) : null
+        };
+      });
+      const weightSeries = days.map(d => bodyMap[d]?.w ?? null);
+      const bfSeries = days.map(d => bodyMap[d]?.bf ?? null);
+      const ma7Series = days.map((d) => {
+        const win = [];
+        for (let k = 0; k < 7; k++) {
+          const v = bodyMap[shiftDate(d, -k)]?.w;
+          if (v !== undefined) win.push(v);
+        }
+        return win.length >= 2 ? Number((win.reduce((a, b) => a + b, 0) / win.length).toFixed(2)) : null;
+      });
+
+      const bodyCount = weightSeries.filter(v => v !== null).length;
+      document.getElementById("body-30d-meta").textContent = `近30天 ${bodyCount} 条称重`;
+
+      if (bodyChartInstance) bodyChartInstance.destroy();
+      const bodyCanvas = document.getElementById("bodyChart");
+      bodyChartInstance = new Chart(bodyCanvas, {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            {
+              label: "体重原始值 (kg)",
+              data: weightSeries,
+              borderColor: "rgba(24, 28, 24, 0.35)",
+              backgroundColor: "rgba(24, 28, 24, 0.55)",
+              showLine: false,
+              pointRadius: 3.5,
+              yAxisID: "y"
+            },
+            {
+              label: "7日均值体重 (kg)",
+              data: ma7Series,
+              borderColor: "#1d6f42",
+              backgroundColor: "#1d6f42",
+              borderWidth: 2.2,
+              tension: 0.3,
+              spanGaps: true,
+              pointRadius: 0,
+              yAxisID: "y"
+            },
+            {
+              label: "体脂率 (%)",
+              data: bfSeries,
+              borderColor: "#d97706",
+              backgroundColor: "#d97706",
+              borderDash: [4, 3],
+              tension: 0.25,
+              spanGaps: true,
+              pointRadius: 2.5,
+              yAxisID: "y1"
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: { legend: { position: "bottom", labels: { boxWidth: 10, font: { size: 11 } } } },
+          scales: {
+            y: { position: "left", title: { display: true, text: "kg" } },
+            y1: { position: "right", grid: { drawOnChartArea: false }, title: { display: true, text: "%" } }
+          }
+        }
+      });
+    }
+
+    async function boot() {
+      const picker = document.getElementById("date-picker");
+      picker.value = getBeijingToday();
+      await loadAllData(picker.value);
+      render(picker.value);
+
+      picker.addEventListener("change", async () => {
+        if (!picker.value) return;
+        await loadAllData(picker.value);
+        render(picker.value);
+      });
+
+      document.getElementById("refresh-btn").addEventListener("click", async () => {
+        await loadAllData(picker.value || getBeijingToday());
+        render(picker.value || getBeijingToday());
+      });
+    }
+
+    boot();
+  </script>
+</body>
+</html>

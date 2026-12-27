@@ -1,0 +1,113 @@
+---
+name: diet-logger
+description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌酸、计算每日营养缺口及基于体重/体脂趋势的增肌饮食指导。当用户发来餐食照片、营养成分表照片、报餐文字、补剂打卡、修正记录或要求饮食复盘时使用。
+---
+
+# Diet Logger 饮食记录与增肌指导 Skill
+
+## 适用场景
+
+- 用户发来**餐食照片**或**文字描述**（例如“午饭吃这个，米饭吃了一半”）
+- 用户发来**营养成分表 / 配料表照片**（如蛋白粉、零食、饮料、便利店便当）
+- 用户报备**蛋白粉、肌酸**等补剂
+- 用户事后**修正某顿记录**（如“刚才那顿米饭只吃了一半”）
+- 用户要求**今日汇总**或**周度趋势复盘与热量目标调整**
+
+---
+
+## 工作流 1：收到营养成分表 / 配料表照片
+
+1. 从照片读取每份或每 100g（/100ml）的能量、蛋白质、脂肪、碳水化合物、膳食纤维（若有）以及每勺/每份克重。
+   - **能量单位注意**：中国包装常标 `kJ`（千焦），务必换算为千卡：`kcal = kJ / 4.184`（保留 1 位小数）。
+2. 调用查表脚本写入一级个人库（所有入库营养值统一折算为 **每 100g**）：
+   ```bash
+   python .agents/skills/diet-logger/scripts/lookup.py --add-personal \
+     --name "蛋白粉品牌名" \
+     --aliases "蛋白粉|乳清蛋白" \
+     --default-serving 30 \
+     --kcal 380 --protein 76 --fat 5 --carbs 8 --fiber 0 \
+     --source "label_photo" \
+     --notes "每勺30g"
+   ```
+3. 如果用户同时说明“刚喝了一勺/刚吃了”，立刻按工作流 2 入账；否则直接 `git add data/my_foods.csv && git commit && git push` 并回复确认。
+
+---
+
+## 工作流 2：收到餐食照片或文字报餐（核心流程）
+
+### 第 1 步：直接视觉拆解（禁止反问重拍，不标不确定项）
+
+- 直接按画面给出你的**最佳分量估计（克）**，不要列出“不确定项”，不要让用户重拍。
+- **成品中餐拆解规则**：将一盘中餐炒菜/外卖/食堂菜拆成**「主料 + 配料 + 烹调用油/酱汁」**三部分分别估重。
+  - 参考基准：清炒/白灼菜估油 `5–8g`；普通家常/食堂炒菜估油 `12–18g`；重油外卖/干锅/红烧/麻辣烫红油估油 `20–30g`；浓糖醋/红烧勾芡额外估白糖/淀粉 `8–15g`。
+  - **生重 vs 熟重铁律**：照片里看到的米饭、面条、煮/炒肉都是**熟重**！查表时务必匹配熟食条目（例如熟米饭约 `116 kcal/100g`，绝不能拿生大米 `346 kcal/100g` 乘以熟饭克重；若数据库只有生肉条目，肉类熟重约相当于生重 × `1.3` 折算，必须在备注写明）。
+- **肌酸识别**：如果用户提到“喝了肌酸 / 吃了 5g 肌酸”，顺手调用 `log_meal.py --creatine 5` 打卡。
+
+### 第 2 步：严格执行三级权威查表（禁止凭记忆编造每 100g 数值）
+
+对拆解出的每一项食物，按以下顺序查表：
+
+1. **一级（个人常用库）→ 二级（《中国食物成分表 第 6 版》）**：
+   ```bash
+   python .agents/skills/diet-logger/scripts/lookup.py "熟米饭" "鸡胸肉" "鸡蛋" "植物油"
+   ```
+   - 优先采用 `tier=1 (personal)` 命中结果；其次采用 `tier=2 (cfcd_6th)` 官方表结果。
+2. **三级（联网查连锁品牌并自动缓存）**：
+   - 若为国内连锁餐饮/茶饮/便利店单品（如麦当劳、瑞幸、霸王茶姬、赛百味、罗森/全家饭团）且 1、2 级均未命中，联网检索官方公开营养成分表。
+   - 查到后**立刻用 `lookup.py --add-personal` 缓存进 `data/my_foods.csv`**（标注 `source="web_official"`），下次自动升级为一级命中。
+
+### 第 3 步：脚本精确入账与当日汇总
+
+整理好本餐 JSON 列表后，调用 `log_meal.py` 一次性原子入账（支持同时打卡肌酸）：
+
+```bash
+python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-json '[
+  {"food_name":"熟米饭","grams":200,"kcal_100g":116,"protein_100g":2.6,"fat_100g":0.3,"carbs_100g":25.9,"fiber_100g":0.3,"source_tier":"tier2_cfcd","note":"一中碗"},
+  {"food_name":"去皮鸡胸肉(熟折算)","grams":150,"kcal_100g":165,"protein_100g":31,"fat_100g":3.6,"carbs_100g":0,"fiber_100g":0,"source_tier":"tier2_cfcd","note":"按生重195g折算"},
+  {"food_name":"烹调用植物油","grams":15,"kcal_100g":899,"protein_100g":0,"fat_100g":99.9,"carbs_100g":0,"fiber_100g":0,"source_tier":"tier2_cfcd","note":"外卖炒菜估油"}
+]'
+```
+
+- 仅打卡肌酸时：
+  ```bash
+  python .agents/skills/diet-logger/scripts/log_meal.py --creatine 5 --note "练后"
+  ```
+- 事后修正上一条或某日某项记录时（先用 `--show-today` 查看行号，再用 `--update-row` 或 `--delete-row`）：
+  ```bash
+  python .agents/skills/diet-logger/scripts/log_meal.py --show-date 2026-12-27
+  python .agents/skills/diet-logger/scripts/log_meal.py --update-row 1 --grams 100 --note "米饭吃了一半"
+  ```
+
+### 第 4 步：立即提交并推送 GitHub
+
+确认没有暂存任何图片文件后，提交变更并推送到远端 `main`：
+
+```bash
+git add data/ config/
+git commit -m "log(diet): 2026-12-27 lunch"
+git push
+```
+
+### 第 5 步：按固定三段式输出手机端回复
+
+直接引用 `log_meal.py` 输出的精确数值（禁止自行心算）：
+1. **本餐拆解**：逐项列出菜品/估重/热量/蛋白/脂肪/碳水，以及本餐小计。
+2. **今日累计与缺口**：已摄入 vs 目标值（热量、蛋白质、脂肪、碳水）及剩余缺口。
+3. **下顿建议**：结合当前增肌目标给出 1–2 句可执行建议（例如蛋白差多少、碳水该怎么补、脂肪是否偏高需清淡）；若当前为北京时间 18:00 以后且 `creatine_logged` 为 `false`，顺嘴提醒补吃今日肌酸。
+
+---
+
+## 工作流 3：周复盘与目标校准（仅在用户确认后才改目标）
+
+运行趋势诊断脚本（默认**只读不修改** `config/profile.json`）：
+
+```bash
+python .agents/skills/diet-logger/scripts/weekly_review.py
+```
+
+- 输出内容包含：最新体重/体脂率、7 日滑动平均体重周增速（干净增肌区间 `+0.2% ~ +0.35%/周`）、14–30 天体脂率变化、近 7 日平均摄入与达标率，以及脚本给出的**热量微调建议**。
+- **严禁自动修改目标**！只有当用户明确回复同意调整后，才执行：
+  ```bash
+  python .agents/skills/diet-logger/scripts/weekly_review.py --apply-suggested
+  ```
+  随后 `git add config/profile.json && git commit && git push`。
