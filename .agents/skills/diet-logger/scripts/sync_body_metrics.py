@@ -20,6 +20,8 @@ from common import (
     parse_flexible_date,
     parse_flexible_float,
     read_csv_rows,
+    rollback_on_error,
+    sanitize_csv_text,
     save_profile,
     write_csv_rows,
 )
@@ -57,11 +59,17 @@ def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_scre
     updated = 0
     processed: list[dict[str, str]] = []
 
+    seen = set()
     for item in records:
-        day = parse_flexible_date(item.get("date"))
+        if not isinstance(item, dict) or not isinstance(item.get("date"), str) or not item["date"].strip():
+            raise ValueError("批量导入每条记录必须明确提供 date")
+        day = parse_flexible_date(item["date"])
+        if day in seen:
+            raise ValueError(f"批次日期 {day} 重复，请先去重，优先保留早晨空腹记录")
+        seen.add(day)
         weight_kg = normalize_weight(item.get("weight_kg"))
         body_fat_pct = normalize_body_fat(item.get("body_fat_pct"))
-        source = str(item.get("source") or default_source).strip()
+        source = sanitize_csv_text(item.get("source") or default_source)
 
         prev = by_date.get(day)
         if body_fat_pct is None and prev and prev.get("body_fat_pct"):
@@ -83,7 +91,6 @@ def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_scre
         processed.append(row)
 
     sorted_rows = [by_date[k] for k in sorted(by_date.keys())]
-    write_csv_rows(BODY_METRICS_PATH, BODY_METRICS_HEADERS, sorted_rows)
 
     # Auto-initialize Katch-McArdle baseline once using the latest chronological record
     profile_initialized = False
@@ -96,8 +103,12 @@ def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_scre
             profile["targets"] = compute_baseline_targets(
                 profile, latest_w, latest_bf, baseline_date=latest["date"]
             )
-            save_profile(profile)
             profile_initialized = True
+
+    with rollback_on_error(BODY_METRICS_PATH):
+        write_csv_rows(BODY_METRICS_PATH, BODY_METRICS_HEADERS, sorted_rows)
+        if profile_initialized:
+            save_profile(profile)
 
     return {
         "ok": True,
@@ -135,9 +146,10 @@ def recalc_baseline_from_latest() -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="写入单条或批量体重与体脂率到 data/body_metrics.csv")
-    parser.add_argument("--records-json", default="", help="JSON 数组，每项含 date/weight_kg/body_fat_pct")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--records-json", help="JSON 数组，每项含 date/weight_kg/body_fat_pct")
     parser.add_argument("--date", default="", help="单条日期 YYYY-MM-DD（默认今天北京时间）")
-    parser.add_argument("--weight", default="", help="单条体重 (kg)")
+    mode.add_argument("--weight", default="", help="单条体重 (kg)")
     parser.add_argument("--body-fat", default="", help="单条体脂率（支持 16.5 或 0.165）")
     parser.add_argument("--source", default="tanita_screenshot", help="数据来源标识")
     parser.add_argument(
@@ -148,7 +160,7 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        if args.records_json:
+        if args.records_json is not None:
             items = json.loads(args.records_json)
             if not isinstance(items, list):
                 raise ValueError("--records-json 必须是 JSON 数组")
@@ -161,7 +173,7 @@ def main() -> None:
             result = sync_batch(
                 [
                     {
-                        "date": args.date,
+                        "date": parse_flexible_date(args.date),
                         "weight_kg": args.weight,
                         "body_fat_pct": args.body_fat,
                         "source": args.source,

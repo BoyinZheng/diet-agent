@@ -18,11 +18,14 @@ from common import (
     MY_FOODS_HEADERS,
     MY_FOODS_PATH,
     read_csv_rows,
+    sanitize_csv_text,
+    valid_number,
     write_csv_rows,
 )
 
 # Common Chinese meal shorthand aliases -> preferred canonical search terms
 QUERY_SYNONYMS: dict[str, list[str]] = {
+    "香蕉": ["香蕉［甘蕉］"],
     "米饭": ["粳米饭（蒸）", "籼米饭（蒸）", "米饭"],
     "熟米饭": ["粳米饭（蒸）", "籼米饭（蒸）", "米饭"],
     "白米饭": ["粳米饭（蒸）", "籼米饭（蒸）", "米饭"],
@@ -35,7 +38,7 @@ QUERY_SYNONYMS: dict[str, list[str]] = {
     "食用油": ["花生油", "菜籽油", "大豆油"],
     "猪瘦肉": ["猪肉（瘦）", "猪里脊"],
     "猪肉": ["猪肉（瘦）", "猪肉（代表值）", "猪肉（肥瘦）"],
-    "牛肉": ["牛肉（瘦）", "牛肉（代表值）", "牛腱子"],
+    "牛肉": ["牛肉（代表值，瘦，fat3g）", "牛腱子"],
     "全麦面包": ["面包（全麦）", "全麦面包", "面包"],
 }
 
@@ -49,25 +52,53 @@ def _to_float(val: str | None) -> float:
         return 0.0
 
 
+ATTRIBUTE_GROUPS = (
+    ({"脱脂", "低脂", "半脱脂"}, {"全脂"}),
+    ({"无糖", "零糖", "不加糖"}, {"含糖", "甜"}),
+    ({"瘦"}, {"肥", "肥瘦", "五花"}),
+    ({"生", "生肉", "原料"}, {"熟", "即食", "成品"}),
+)
+BRANDS = ("麦当劳", "肯德基", "瑞幸", "山姆", "星悦食家", "康比特", "奥普帝蒙")
+
+
+def _normalize_name(value: str) -> str:
+    return re.sub(r"[（(［\[][^）)］\]]*[）)］\]]", "", value).strip().lower()
+
+
 def _score_match(query: str, name: str, aliases: str = "") -> float:
     q = query.strip().lower()
     n = name.strip().lower()
-    core_n = re.sub(r"[（(].*?[）)]", "", n).strip()
+    normalized = _normalize_name(n)
     alias_list = [a.strip().lower() for a in aliases.split("|") if a.strip()]
-
+    bracket_aliases = re.findall(r"[［\[]([^］\]]+)[］\]]", n)
+    for value in bracket_aliases:
+        alias_list.extend(x.strip().lower() for x in re.split(r"[，,、/\s]+", value) if x.strip())
+    searchable = [n, normalized, *alias_list]
+    score = 0.0
     if q == n or q in alias_list:
-        return 1.0
-    if q == core_n:
-        if "代表值" in n or "均值" in n or "蒸" in n or "瘦" in n:
-            return 0.97
-        return 0.94
-    if any(q in a or a in q for a in alias_list):
-        return 0.92
-    if q in n:
-        return 0.85 - min(0.15, (len(n) - len(q)) * 0.015)
-    if n in q:
-        return 0.75
-    return SequenceMatcher(None, q, n).ratio() * 0.72
+        score = 1.0
+    elif q == normalized:
+        score = 0.97 if any(k in n for k in ("代表值", "均值", "蒸", "瘦")) else 0.94
+    elif any(q in alias for alias in alias_list):
+        score = 0.88
+    elif q in n:
+        score = max(0.45, 0.82 - max(0, len(n) - len(q)) * 0.008)
+    elif normalized in q and len(normalized) >= 3:
+        score = 0.65
+    else:
+        score = SequenceMatcher(None, q, normalized).ratio() * 0.55
+    for preferred, opposite in ATTRIBUTE_GROUPS:
+        if any(term in q for term in preferred) and any(term in " ".join(searchable) for term in opposite):
+            return 0.0
+        if any(term in q for term in opposite) and any(term in " ".join(searchable) for term in preferred):
+            return 0.0
+    query_brands = {brand for brand in BRANDS if brand in q}
+    item_brands = {brand for brand in BRANDS if any(brand in value for value in searchable)}
+    if query_brands and not query_brands.issubset(item_brands):
+        return 0.0
+    if score < 1.0 and not query_brands and not any(term in q for term in ("复合", "清汤", "熟")) and item_brands:
+        score = min(score, 0.44)
+    return score
 
 
 def search_food(query: str, limit: int = 5) -> dict[str, Any]:
@@ -116,6 +147,11 @@ def search_food(query: str, limit: int = 5) -> dict[str, Any]:
                         "name": name,
                         "category": row.get("category", ""),
                         "state_hint": row.get("state_hint", "通用"),
+                        "edible_pct": _to_float(row.get("edible_pct")) if row.get("edible_pct") not in (None, "") else 100.0,
+                        **({"data_warning": "数据库热量为 0，但三大营养素合计超过 1g，请人工复核。"}
+                           if _to_float(row.get("calories_kcal")) == 0 and sum(_to_float(row.get(k)) for k in ("protein_g", "fat_g", "carbs_g")) > 1
+                           else ({"data_warning": "膳食纤维高于总碳水，请人工复核。"}
+                                 if _to_float(row.get("carbs_g")) < _to_float(row.get("fiber_g")) else {})),
                         "kcal_100g": _to_float(row.get("calories_kcal")),
                         "protein_100g": _to_float(row.get("protein_g")),
                         "fat_100g": _to_float(row.get("fat_g")),
@@ -145,16 +181,16 @@ def search_food(query: str, limit: int = 5) -> dict[str, Any]:
 def add_personal_food(args: argparse.Namespace) -> dict[str, Any]:
     rows = read_csv_rows(MY_FOODS_PATH)
     new_row = {
-        "name": args.name.strip(),
-        "aliases": args.aliases.strip(),
-        "default_serving_g": str(args.default_serving) if args.default_serving is not None else "",
-        "calories_kcal": f"{args.kcal:.1f}",
-        "protein_g": f"{args.protein:.1f}",
-        "fat_g": f"{args.fat:.1f}",
-        "carbs_g": f"{args.carbs:.1f}",
-        "fiber_g": f"{args.fiber:.1f}",
-        "source": args.source.strip(),
-        "notes": args.notes.strip(),
+        "name": sanitize_csv_text(args.name),
+        "aliases": sanitize_csv_text(args.aliases),
+        "default_serving_g": str(valid_number(args.default_serving, "default-serving", positive=True)) if args.default_serving is not None else "",
+        "calories_kcal": f"{valid_number(args.kcal, 'kcal'):.1f}",
+        "protein_g": f"{valid_number(args.protein, 'protein'):.1f}",
+        "fat_g": f"{valid_number(args.fat, 'fat'):.1f}",
+        "carbs_g": f"{valid_number(args.carbs, 'carbs'):.1f}",
+        "fiber_g": f"{valid_number(args.fiber, 'fiber'):.1f}",
+        "source": sanitize_csv_text(args.source),
+        "notes": sanitize_csv_text(args.notes),
     }
 
     updated = False
@@ -191,7 +227,11 @@ def main() -> None:
         if not args.name.strip():
             print(json.dumps({"ok": False, "error": "--add-personal 需要提供 --name"}, ensure_ascii=False), file=sys.stderr)
             sys.exit(1)
-        print(json.dumps(add_personal_food(args), ensure_ascii=False, indent=2))
+        try:
+            print(json.dumps(add_personal_food(args), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            sys.exit(1)
         return
 
     if not args.queries:

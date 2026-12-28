@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import os
 import re
+import tempfile
+from contextlib import contextmanager
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -74,7 +79,9 @@ WORKOUT_HEADERS = [
     "exercises",
     "total_sets",
     "duration_min",
+    "duration_source",
     "estimated_rpe",
+    "raw_burn_kcal",
     "estimated_burn_kcal",
     "calorie_bonus_kcal",
     "note",
@@ -119,7 +126,7 @@ def parse_flexible_date(raw: str | None) -> str:
     if not raw or not raw.strip():
         return today_beijing_str()
     text = raw.strip()
-    m = re.search(r"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})", text)
+    m = re.fullmatch(r"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})日?", text)
     if m:
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
         return date(y, mo, d).isoformat()
@@ -147,24 +154,100 @@ def load_profile() -> dict[str, Any]:
         return json.load(f)
 
 
+@contextmanager
+def atomic_text(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent,
+        prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    )
+    try:
+        with tmp:
+            yield tmp
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+@contextmanager
+def rollback_on_error(path: Path):
+    """Restore the first file if a related second write fails."""
+    original = path.read_bytes() if path.exists() else None
+    try:
+        yield
+    except Exception:
+        if original is None:
+            path.unlink(missing_ok=True)
+        elif not path.exists() or path.read_bytes() != original:
+            with atomic_text(path) as stream:
+                stream.write(original.decode("utf-8"))
+        raise
+
+
 def save_profile(profile: dict[str, Any]) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with CONFIG_PATH.open("w", encoding="utf-8", newline="\n") as f:
-        json.dump(profile, f, ensure_ascii=False, indent=2)
+    with atomic_text(CONFIG_PATH) as f:
+        json.dump(profile, f, ensure_ascii=False, indent=2, allow_nan=False)
         f.write("\n")
 
 
-def calc_age(birth_date_str: str, ref_date: date | None = None) -> int:
+def sanitize_csv_text(text: Any) -> str:
+    return re.sub(r"\r\n?|\n", " ", str(text if text is not None else "")).strip()
+
+
+def validate_time(value: str) -> str:
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+        raise ValueError("时间必须为 HH:MM（00:00–23:59）")
+    return value
+
+
+def valid_number(value: Any, name: str, *, positive: bool = False) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} 必须是有效数值") from None
+    if isinstance(value, bool) or not math.isfinite(number) or number < 0 or (positive and not number):
+        raise ValueError(f"{name} 必须是有限{'正数' if positive else '非负数'}")
+    return number
+
+
+def calc_age(user_or_birth: dict[str, Any] | str, ref_date: date | None = None) -> int:
     ref = ref_date or now_beijing().date()
-    bd = date.fromisoformat(birth_date_str)
-    years = ref.year - bd.year
-    if (ref.month, ref.day) < (bd.month, bd.day):
-        years -= 1
-    return years
+    user = user_or_birth if isinstance(user_or_birth, dict) else {"birth_date": user_or_birth}
+    if user.get("birth_date"):
+        bd = date.fromisoformat(user["birth_date"])
+        return ref.year - bd.year - ((ref.month, ref.day) < (bd.month, bd.day))
+    if user.get("birth_year"):
+        return ref.year - int(user["birth_year"])
+    if user.get("age") is not None:
+        return int(user["age"])
+    raise ValueError("使用 Mifflin-St Jeor 需要出生年份或年龄")
+
+
+def round_half_up(val: float) -> int:
+    return int(Decimal(str(val)).to_integral_value(rounding=ROUND_HALF_UP))
 
 
 def round_to_10(val: float) -> int:
-    return int(round(val / 10.0) * 10)
+    return 10 * round_half_up(val / 10.0)
+
+
+def compute_macro_targets(target_kcal: int, weight_kg: float, goal: dict) -> dict[str, int]:
+    protein = round_half_up(weight_kg * float(goal.get("protein_g_per_kg", 1.8)))
+    fat = max(
+        round_half_up(weight_kg * float(goal.get("min_fat_g_per_kg", 0.8))),
+        round_half_up(target_kcal * float(goal.get("target_fat_pct", 0.25)) / 9),
+    )
+    carbs = round_half_up(max(0, target_kcal - protein * 4 - fat * 9) / 4)
+    return {"protein_g": protein, "fat_g": fat, "carbs_g": carbs}
+
+
+def compute_fiber_target_g(kcal: int, goal: dict) -> int:
+    return round_half_up(kcal * float(goal.get("fiber_g_per_1000kcal", 14)) / 1000)
+
+
+def target_mode(profile: dict) -> str:
+    mode = profile.get("targets", {}).get("mode") or profile.get("goal", {}).get("target_mode")
+    return mode or "legacy_flat"
 
 
 def infer_intensity_from_rpe(rpe: float | None, explicit: str = "") -> str:
@@ -180,20 +263,24 @@ def infer_intensity_from_rpe(rpe: float | None, explicit: str = "") -> str:
     return "moderate"
 
 
-def get_latest_weight_kg(profile: dict[str, Any] | None = None) -> float:
-    body_rows = read_csv_rows(BODY_METRICS_PATH)
-    valid = [r for r in body_rows if r.get("date") and r.get("weight_kg")]
-    if valid:
-        valid.sort(key=lambda r: r["date"])
+def get_weight_as_of(day: str, profile: dict | None = None) -> float:
+    weights = []
+    for row in read_csv_rows(BODY_METRICS_PATH):
         try:
-            return float(valid[-1]["weight_kg"])
+            measured = date.fromisoformat(row.get("date") or "").isoformat()
+            weight = float(row.get("weight_kg") or 0)
         except ValueError:
-            pass
-    if profile:
-        bw = profile.get("targets", {}).get("baseline_weight_kg")
-        if bw:
-            return float(bw)
-    return 70.0
+            continue
+        if 30 <= weight <= 250:
+            weights.append((measured, weight))
+    if weights:
+        weights.sort()
+        return next((kg for d, kg in reversed(weights) if d <= day), weights[0][1])
+    return float((profile or {}).get("targets", {}).get("baseline_weight_kg") or 70.0)
+
+
+def get_latest_weight_kg(profile: dict | None = None) -> float:
+    return get_weight_as_of(today_beijing_str(), profile)
 
 
 def compute_baseline_targets(
@@ -204,7 +291,7 @@ def compute_baseline_targets(
 ) -> dict[str, Any]:
     """Compute base daily targets.
 
-    In method_b_dynamic mode (default):
+    In method_b_dynamic mode:
       - Base target represents a Rest Day: rest_tdee = BMR * rest_activity_multiplier (1.40)
       - Bulk rest day adds rest_day_surplus_kcal (+200 kcal)
       - Training days dynamically add workout burn + training_extra_surplus_kcal (+100 kcal) in carbs.
@@ -214,10 +301,7 @@ def compute_baseline_targets(
     user = profile["user"]
     goal = profile["goal"]
 
-    age = calc_age(user["birth_date"])
-    height_cm = float(user["height_cm"])
-    sex = user.get("sex", "male").lower()
-    target_mode = goal.get("target_mode", "method_b_dynamic").lower()
+    mode = goal.get("target_mode") or target_mode(profile)
     phase = goal.get("phase", "bulk").lower()
 
     if body_fat_pct is not None and 3.0 <= body_fat_pct <= 60.0:
@@ -225,11 +309,14 @@ def compute_baseline_targets(
         bmr = 370.0 + 21.6 * lbm
         bmr_formula = f"Katch-McArdle (LBM={lbm:.1f}kg)"
     else:
+        age = calc_age(user, date.fromisoformat(baseline_date) if baseline_date else None)
+        height_cm = float(user["height_cm"])
+        sex = user.get("sex", "male").lower()
         sex_offset = 5.0 if sex == "male" else -161.0
         bmr = 10.0 * weight_kg + 6.25 * height_cm - 5.0 * age + sex_offset
         bmr_formula = "Mifflin-St Jeor"
 
-    if target_mode == "method_b_dynamic":
+    if mode == "method_b_dynamic":
         rest_mult = float(goal.get("rest_activity_multiplier", 1.40))
         tdee = bmr * rest_mult
         if phase == "bulk":
@@ -260,21 +347,14 @@ def compute_baseline_targets(
         note = f"由 {bmr_formula} 初始化（阶段: {phase}，盈余/缺口: {delta:+.0f} kcal）"
 
     target_kcal = round_to_10(tdee + delta)
-    protein_g = round(weight_kg * float(goal.get("protein_g_per_kg", 1.8)))
-    fat_g = round(weight_kg * float(goal.get("min_fat_g_per_kg", 0.8)))
-    remaining_kcal = max(0.0, target_kcal - protein_g * 4.0 - fat_g * 9.0)
-    carbs_g = round(remaining_kcal / 4.0)
-
     return {
         "initialized": True,
-        "mode": target_mode,
+        "mode": mode,
         "calories_kcal": int(target_kcal),
-        "protein_g": int(protein_g),
-        "fat_g": int(fat_g),
-        "carbs_g": int(carbs_g),
-        "estimated_rest_tdee_kcal": int(round(tdee)),
-        "estimated_tdee_kcal": int(round(tdee)),
-        "bmr_kcal": int(round(bmr)),
+        **compute_macro_targets(target_kcal, weight_kg, goal),
+        "estimated_rest_tdee_kcal": round_half_up(tdee) if mode == "method_b_dynamic" else None,
+        "estimated_tdee_kcal": round_half_up(tdee),
+        "bmr_kcal": round_half_up(bmr),
         "formula": formula_used,
         "baseline_weight_kg": round(weight_kg, 2),
         "baseline_body_fat_pct": round(body_fat_pct, 2) if body_fat_pct is not None else None,
@@ -290,139 +370,106 @@ def estimate_workout_energy(
     intensity: str,
     total_sets: int = 0,
     duration_min: int | None = None,
-    has_existing_strength_bonus_today: bool = False,
     weight_kg: float | None = None,
-) -> dict[str, int]:
-    """Method B single-session burn & dynamic calorie bonus formula."""
-    goal = profile.get("goal", {})
-    phase = goal.get("phase", "bulk").lower()
-    wt = workout_type.strip().lower() or "other"
-    inten = intensity.strip().lower()
-    if inten not in WORKOUT_INTENSITY_FACTORS:
-        inten = "moderate"
-
-    w_kg = weight_kg if weight_kg is not None else get_latest_weight_kg(profile)
-
-    if wt == "cardio":
-        dur = duration_min if (duration_min and duration_min > 0) else 30
-        net_met = CARDIO_NET_METS[inten]
-        raw_burn = net_met * w_kg * (dur / 60.0)
-        burn_kcal = max(30, round_to_10(raw_burn))
-        extra_surplus = 0
+) -> dict[str, Any]:
+    """Estimate a single session. Eligibility for the surplus depends on the full day."""
+    if total_sets < 0 or (duration_min is not None and duration_min <= 0):
+        raise ValueError("组数不能为负，提供的时长必须大于 0")
+    if workout_type == "cardio" and not duration_min:
+        raise ValueError("有氧训练必须提供 --duration")
+    if not total_sets and not duration_min:
+        raise ValueError("力量训练至少提供 --sets 或 --duration")
+    weight = weight_kg if weight_kg is not None else get_latest_weight_kg(profile)
+    duration = duration_min or round_half_up(total_sets * 2.8)
+    warnings = []
+    if total_sets and duration_min and not 1 <= duration_min / total_sets <= 8:
+        warnings.append("平均每组用时超出 1–8 分钟，请核对组数与时长")
+    if workout_type == "cardio":
+        raw = CARDIO_NET_METS[intensity] * weight * duration / 60
     else:
-        kcal_per_set_70 = float(goal.get("kcal_per_set_70kg", 12.5))
-        group_factor = WORKOUT_GROUP_FACTORS.get(wt, 0.90)
-        inten_factor = WORKOUT_INTENSITY_FACTORS[inten]
-        if total_sets > 0:
-            raw_burn = total_sets * kcal_per_set_70 * (w_kg / 70.0) * group_factor * inten_factor
-            dur = duration_min if (duration_min and duration_min > 0) else max(20, int(round(total_sets * 2.8)))
+        group = WORKOUT_GROUP_FACTORS[workout_type]
+        if total_sets:
+            per_set = float(profile["goal"].get("kcal_per_set_70kg", 12.5))
+            raw = total_sets * per_set * (weight / 70) * group * WORKOUT_INTENSITY_FACTORS[intensity]
         else:
-            dur = duration_min if (duration_min and duration_min > 0) else 45
-            # Fallback to METs if total_sets not given
-            net_met = {"light": 2.5, "moderate": 4.0, "hard": 5.0}[inten]
-            raw_burn = net_met * w_kg * (dur / 60.0) * group_factor
-        burn_kcal = max(50, round_to_10(raw_burn))
-        if phase == "bulk" and not has_existing_strength_bonus_today:
-            extra_surplus = int(round(float(goal.get("training_extra_surplus_kcal", 100))))
-        else:
-            extra_surplus = 0
-
+            net_met = {"light": 2.5, "moderate": 4.0, "hard": 5.0}[intensity]
+            raw = net_met * weight * duration / 60 * group
     return {
-        "duration_min": int(dur),
-        "estimated_burn_kcal": int(burn_kcal),
-        "extra_surplus_kcal": int(extra_surplus),
-        "calorie_bonus_kcal": int(burn_kcal + extra_surplus),
+        "duration_min": duration,
+        "duration_source": "reported" if duration_min else "estimated",
+        "warnings": warnings,
+        "raw_burn_kcal": round(raw, 8),
+        "estimated_burn_kcal": round_to_10(raw),
+    }
+
+
+def workout_adjustment(rows: list[dict], profile: dict) -> dict[str, int]:
+    goal = profile.get("goal", {})
+    dynamic = target_mode(profile) == "method_b_dynamic"
+    strength = [r for r in rows if r.get("workout_type") != "cardio"]
+    sets = sum(int(r.get("total_sets") or 0) for r in strength)
+    minutes = sum(int(r.get("duration_min") or 0) for r in strength)
+    burn = round_to_10(sum(float(r.get("estimated_burn_kcal") or 0) for r in rows))
+    extra = 0
+    if dynamic and goal.get("phase", "bulk").lower() == "bulk" and (sets >= 6 or minutes >= 20):
+        extra = round_half_up(float(goal.get("training_extra_surplus_kcal", 100)))
+    return {
+        "workout_count": len(rows),
+        "total_sets": sets,
+        "estimated_burn_kcal": burn,
+        "extra_surplus_kcal": extra,
+        "total_bonus_kcal": burn + extra if dynamic else 0,
     }
 
 
 def get_day_workouts(day: str) -> list[dict[str, Any]]:
-    rows = read_csv_rows(WORKOUTS_PATH)
-    result: list[dict[str, Any]] = []
-    for idx, r in enumerate(rows):
-        if r.get("date", "").strip() == day:
-            item = dict(r)
-            item["_row_index"] = idx + 1
-            result.append(item)
-    return result
+    return [dict(row, _row_index=i) for i, row in enumerate(read_csv_rows(WORKOUTS_PATH), 1)
+            if row.get("date") == day]
 
 
-def get_effective_targets_for_date(day: str, profile: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return base target, day workout bonus, and effective daily macro targets for a specific date."""
-    prof = profile or load_profile()
+def get_effective_targets_for_date(day: str, profile: dict | None = None, *,
+                                   workouts: list[dict] | None = None,
+                                   consumed_fiber_g: float | None = None) -> dict[str, Any]:
+    prof = profile if profile is not None else load_profile()
     targets = prof.get("targets", {})
     goal = prof.get("goal", {})
-    mode = targets.get("mode") or goal.get("target_mode", "method_b_dynamic")
-
-    day_workouts = get_day_workouts(day)
-
-    if not targets.get("initialized") or not targets.get("calories_kcal"):
-        return {
-            "initialized": False,
-            "mode": mode,
-            "day_type": "training" if day_workouts else "rest",
-            "workouts": day_workouts,
-            "base_targets": None,
-            "workout_adjustment": None,
-            "effective_targets": None,
-        }
-
-    base_kcal = int(targets["calories_kcal"])
-    base_p = int(targets["protein_g"])
-    base_f = int(targets["fat_g"])
-    base_c = int(targets["carbs_g"])
-
-    burn_total = 0
-    bonus_total = 0
-    total_sets = 0
-    for w in day_workouts:
-        try:
-            burn_total += int(round(float(w.get("estimated_burn_kcal") or 0)))
-        except ValueError:
-            pass
-        try:
-            bonus_total += int(round(float(w.get("calorie_bonus_kcal") or 0)))
-        except ValueError:
-            pass
-        try:
-            total_sets += int(round(float(w.get("total_sets") or 0)))
-        except ValueError:
-            pass
-
-    if mode != "method_b_dynamic":
-        bonus_total = 0
-
-    eff_kcal = base_kcal + bonus_total
-    eff_p = base_p
-    eff_f = base_f
-    eff_c = int(round(max(0.0, eff_kcal - eff_p * 4.0 - eff_f * 9.0) / 4.0))
-    bonus_carbs = eff_c - base_c
-
-    return {
-        "initialized": True,
+    mode = target_mode(prof)
+    rows = get_day_workouts(day) if workouts is None else workouts
+    start = targets.get("baseline_date")
+    adjustment = workout_adjustment(rows, prof)
+    info = {
+        "initialized": bool(targets.get("initialized") and targets.get("calories_kcal")),
         "mode": mode,
-        "day_type": "training" if day_workouts else "rest",
-        "workouts": day_workouts,
-        "base_targets": {
-            "calories_kcal": base_kcal,
-            "protein_g": base_p,
-            "fat_g": base_f,
-            "carbs_g": base_c,
-        },
-        "workout_adjustment": {
-            "workout_count": len(day_workouts),
-            "total_sets": total_sets,
-            "estimated_burn_kcal": burn_total,
-            "extra_surplus_kcal": max(0, bonus_total - burn_total),
-            "total_bonus_kcal": bonus_total,
-            "bonus_carbs_g": bonus_carbs,
-        },
-        "effective_targets": {
-            "calories_kcal": eff_kcal,
-            "protein_g": eff_p,
-            "fat_g": eff_f,
-            "carbs_g": eff_c,
-        },
+        "day_type": "training" if rows else "rest",
+        "workouts": rows,
+        "target_effective_from": start,
+        "is_before_target_effective_date": bool(start and day < start),
+        "base_targets": None,
+        "workout_adjustment": adjustment,
+        "effective_targets": None,
+        "target_fiber_g": None,
+        "remaining_fiber_g": None,
     }
+    if not info["initialized"] or info["is_before_target_effective_date"]:
+        return info
+    if mode == "method_b_dynamic" and any(r.get("estimated_burn_kcal") in (None, "") for r in rows):
+        info["target_warning"] = "训练记录缺少估算消耗，请核对旧版记录"
+        return info
+    base = {key: int(targets[key]) for key in ("calories_kcal", "protein_g", "fat_g", "carbs_g")}
+    kcal = base["calories_kcal"] + adjustment["total_bonus_kcal"]
+    carbs = base["carbs_g"]
+    if mode == "method_b_dynamic":
+        carbs = round_half_up(max(0, kcal - base["protein_g"] * 4 - base["fat_g"] * 9) / 4)
+    adjustment["bonus_carbs_g"] = carbs - base["carbs_g"]
+    fiber = compute_fiber_target_g(kcal, goal)
+    info["base_targets"] = base
+    if consumed_fiber_g is None:
+        consumed_fiber_g = sum(float(r.get("fiber_g") or 0) for r in read_csv_rows(meal_file_for_date(day))
+                               if r.get("date") == day)
+    info["target_fiber_g"] = fiber
+    info["remaining_fiber_g"] = round(fiber - consumed_fiber_g, 1)
+    info["effective_targets"] = dict(base, calories_kcal=kcal, carbs_g=carbs, fiber_g=fiber)
+    return info
 
 
 def meal_file_for_date(date_str: str) -> Path:
@@ -438,8 +485,7 @@ def read_csv_rows(path: Path) -> list[dict[str, str]]:
 
 
 def write_csv_rows(path: Path, headers: list[str], rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as f:
+    with atomic_text(path) as f:
         writer = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore")
         writer.writeheader()
         for row in rows:

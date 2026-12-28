@@ -4,3 +4,11 @@ __pycache__/
 Thumbs.db
 *.tmp
 .env
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.heif
+*.gif
+*.bmp

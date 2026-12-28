@@ -21,7 +21,7 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食/训练
 
 1. 从照片读取每份或每 100g（/100ml）的能量、蛋白质、脂肪、碳水化合物、膳食纤维（若有）以及每勺/每份克重。
    - **能量单位注意**：中国包装常标 `kJ`（千焦），务必换算为千卡：`kcal = kJ / 4.184`（保留 1 位小数）。
-2. 调用查表脚本写入一级个人库（所有入库营养值统一折算为 **每 100g**）：
+2. 调用查表脚本写入一级个人库（固体食物按每 100g；液体按包装原单位记录并在 notes 注明）：
    ```bash
    python .agents/skills/diet-logger/scripts/lookup.py --add-personal \
      --name "蛋白粉品牌名" \
@@ -31,7 +31,7 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食/训练
      --source "label_photo" \
      --notes "每勺30g"
    ```
-3. 如果用户同时说明“刚喝了一勺/刚吃了”，立刻按工作流 2 入账；否则直接 `git add data/my_foods.csv && git commit && git push` 并回复确认。
+3. 如果用户同时说明“刚喝了一勺/刚吃了”，立刻按工作流 2 入账；否则检查 git status --short，确认没有图片后仅暂存 data/my_foods.csv，再提交并推送。
 
 ---
 
@@ -42,7 +42,7 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食/训练
 - 直接按画面给出你的**最佳分量估计（克）**，不要列出“不确定项”，不要让用户重拍。
 - **成品中餐拆解规则**：将一盘中餐炒菜/外卖/食堂菜拆成**「主料 + 配料 + 烹调用油/酱汁」**三部分分别估重。
   - 参考基准：清炒/白灼菜估油 `5–8g`；普通家常/食堂炒菜估油 `12–18g`；重油外卖/干锅/红烧/麻辣烫红油估油 `20–30g`；浓糖醋/红烧勾芡额外估白糖/淀粉 `8–15g`。
-  - **生重 vs 熟重铁律**：照片里看到的米饭、面条、煮/炒肉都是**熟重**！查表时务必匹配熟食条目（例如熟米饭约 `118 kcal/100g`，绝不能拿生大米 `345 kcal/100g` 乘以熟饭克重；若数据库只有生肉条目，肉类熟重约相当于生重 × `1.3` 折算，必须在备注写明）。
+  - **生重 vs 熟重铁律**：照片里看到的米饭、面条、煮/炒肉都是**熟重**！查表时务必匹配熟食条目（例如熟米饭约 `118 kcal/100g`，绝不能拿生大米 `345 kcal/100g` 乘以熟饭克重；若数据库只有生肉条目，可用 **生重约等于熟重 × 1.3** 粗估瘦肉；肥肉、析油肉按实物单独估算，并在备注说明）。
 - **肌酸识别**：如果用户提到“喝了肌酸 / 吃了 5g 肌酸”，顺手调用 `log_meal.py --creatine 5` 打卡。
 
 ### 第 2 步：严格执行三级权威查表（禁止凭记忆编造每 100g 数值）
@@ -72,23 +72,18 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
 
 - 仅打卡肌酸时：
   ```bash
-  python .agents/skills/diet-logger/scripts/log_meal.py --creatine 5 --note "练后"
+  python .agents/skills/diet-logger/scripts/log_meal.py --date 2026-12-28 --creatine 5 --note "练后"
+  python .agents/skills/diet-logger/scripts/log_meal.py --date 2026-12-28 --set-creatine 5 --note "修正当日总量"
   ```
 - 事后修正记录时（先用 `--show-date` 查看行号，再用 `--update-row` 或 `--delete-row`）：
   ```bash
   python .agents/skills/diet-logger/scripts/log_meal.py --show-date 2026-12-27
-  python .agents/skills/diet-logger/scripts/log_meal.py --update-row 1 --grams 100 --note "米饭吃了一半"
+  python .agents/skills/diet-logger/scripts/log_meal.py --date 2026-12-27 --update-row 1 --grams 100 --note "米饭吃了一半"
   ```
 
 ### 第 4 步：立即提交并推送 GitHub
 
-确认没有暂存任何图片文件后，提交变更并推送到远端 `main`：
-
-```bash
-git add data/ config/
-git commit -m "log(diet): 2026-12-27 lunch"
-git push
-```
+先运行 git status --short 检查改动，再按实际变更精确暂存，例如 git add -- data/my_foods.csv；确认没有图片后提交并推送到远端 main。不要用整目录 git add data/ config/。
 
 ### 第 5 步：按固定三段式输出手机端回复
 
@@ -112,7 +107,8 @@ git push
    ```
 3. 顺手运行一次 `weekly_review.py` 查看趋势状态（不自动改已有目标），然后提交推送：
    ```bash
-   git add data/body_metrics.csv config/profile.json
+   git status --short
+   git add -- data/body_metrics.csv config/profile.json
    git commit -m "log(body): batch import tanita weigh-ins"
    git push
    ```
@@ -123,12 +119,15 @@ git push
 ## 工作流 4：收到健身训练记录（方法 B 动态碳水加成）
 
 当前项目采用**方法 B（底层休息日基底 + 单次训练动态加碳水）**：
-- **休息日基底**：$\text{BMR} \times 1.40 + 200\text{ kcal}$（蛋白 $1.8\text{ g/kg}$、脂肪 $0.8\text{ g/kg}$ 恒定）。
+- **休息日基底**：$\text{BMR} \times 1.40 + 200\text{ kcal}$（蛋白 `1.8 g/kg`；脂肪取 `0.8 g/kg` 与 `目标热量 × 25% ÷ 9` 中较高值；纤维约 `14 g/1000 kcal`）。
 - **力量训练消耗公式**：$\text{消耗} = \text{组数} \times 12.5 \times (\text{体重}/70) \times \text{肌群系数} \times \text{强度系数}$（四舍五入到 10 kcal）。
   - 肌群系数：`legs/lower/full_body = 1.20`，`push/pull/upper = 1.00`，`arms_shoulders = 0.75`，`core = 0.70`。
   - 强度系数：`light (RPE ≤ 6.5) = 0.85`，`moderate (RPE 7–8) = 1.00`，`hard (RPE ≥ 8.5) = 1.20`。
-  - 增肌期每日首次力量训练额外叠加 `+100 kcal` 合成盈余，全部转为当日碳水增量。
+  - 增肌期当日合格力量训练（力量总组数 ≥ 6 或总时长 ≥ 20 分钟）统一叠加一次 `+100 kcal`，全部转为当日碳水增量；重复或分段记录不会多加，撤销任一条后重新按当日总量计算。
 - **有氧训练**：按净 METs（`light=3.0 / moderate=6.0 / hard=8.5`）× 体重 × 时长(h) 补齐消耗（不额外加合成盈余）。
+- 训练日尽早报备训练类型、组数和强度，便于按当日目标安排训练前后的碳水摄入。
+
+力量训练至少提供正数组数或正时长；有氧必须提供正时长。训练总组数/时长组合明显异常时核对提醒会显示。重复提交会被阻止，确认确实是第二次训练时可使用 `--allow-duplicate`。
 
 记录训练并获取更新后的当日动态目标与缺口：
 
@@ -142,7 +141,7 @@ python .agents/skills/diet-logger/scripts/log_workout.py \
   --note "拉类训练，程度偏弱"
 ```
 
-随后 `git add data/workouts.csv && git commit -m "log(workout): YYYY-MM-DD <type>" && git push`，并向用户展示本次训练消耗、动态碳水加成及更新后的今日剩余缺口。
+随后检查 git status --short，确认没有图片，再精准暂存 git add -- data/workouts.csv，然后提交并推送，并向用户展示本次训练消耗、动态碳水加成及更新后的今日剩余缺口。
 
 ---
 

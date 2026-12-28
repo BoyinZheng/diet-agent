@@ -17,6 +17,10 @@ from common import (
     now_beijing,
     parse_flexible_date,
     read_csv_rows,
+    rollback_on_error,
+    sanitize_csv_text,
+    valid_number,
+    validate_time,
     write_csv_rows,
 )
 
@@ -37,16 +41,25 @@ def infer_meal_type(hour: int) -> str:
     return "snack"
 
 
-def log_creatine(day: str, grams: float, note: str = "") -> dict[str, Any]:
-    rows = read_csv_rows(SUPPLEMENTS_PATH)
-    by_date = {r["date"]: r for r in rows if r.get("date")}
-    existing = _f(by_date[day].get("creatine_g")) if day in by_date else 0.0
-    total = round(existing + grams, 2)
-    merged_note = note.strip() or (by_date[day].get("note", "") if day in by_date else "")
-    by_date[day] = {"date": day, "creatine_g": f"{total:.1f}", "note": merged_note}
-    sorted_rows = [by_date[k] for k in sorted(by_date.keys())]
-    write_csv_rows(SUPPLEMENTS_PATH, SUPPLEMENTS_HEADERS, sorted_rows)
-    return by_date[day]
+MEAL_TYPES = ("breakfast", "lunch", "dinner", "snack")
+SOURCES = ("tier1_personal", "tier2_cfcd", "tier3_web", "tier3_web_ref", "tier3_web_official", "estimated")
+PER_100 = ("kcal_100g", "protein_100g", "fat_100g", "carbs_100g", "fiber_100g")
+TOTALS = ("calories_kcal", "protein_g", "fat_g", "carbs_g", "fiber_g")
+
+
+def prepare_creatine(day: str, grams: float, note: str, *, replace: bool, allow_duplicate: bool):
+    grams = valid_number(grams, "肌酸克数", positive=not replace)
+    by_date = {r["date"]: r for r in read_csv_rows(SUPPLEMENTS_PATH) if r.get("date")}
+    prev = by_date.get(day, {})
+    existing = _f(prev.get("creatine_g"))
+    target = float(load_profile()["goal"].get("creatine_daily_target_g", 5))
+    if not replace and not allow_duplicate and existing >= target and grams == target:
+        raise ValueError("肌酸已达目标且再次追加标准剂量，请使用 --set-creatine 修正总量或 --allow-duplicate 确认追加")
+    total = grams if replace else valid_number(existing + grams, "肌酸总量")
+    row = {"date": day, "creatine_g": f"{total:.1f}",
+           "note": sanitize_csv_text(note) or sanitize_csv_text(prev.get("note", ""))}
+    by_date[day] = row
+    return row, [by_date[d] for d in sorted(by_date)]
 
 
 def get_day_summary(day: str) -> dict[str, Any]:
@@ -84,26 +97,23 @@ def get_day_summary(day: str) -> dict[str, Any]:
         and creatine_g < creatine_target
     )
 
-    eff_info = get_effective_targets_for_date(day, profile)
+    eff_info = get_effective_targets_for_date(day, profile, consumed_fiber_g=totals["fiber_g"])
     eff_targets = eff_info.get("effective_targets")
 
     progress = None
-    if eff_info["initialized"] and eff_targets:
-        progress = {
-            "target_calories_kcal": eff_targets["calories_kcal"],
-            "remaining_calories_kcal": round(eff_targets["calories_kcal"] - totals["calories_kcal"], 1),
-            "target_protein_g": eff_targets["protein_g"],
-            "remaining_protein_g": round(eff_targets["protein_g"] - totals["protein_g"], 1),
-            "target_fat_g": eff_targets["fat_g"],
-            "remaining_fat_g": round(eff_targets["fat_g"] - totals["fat_g"], 1),
-            "target_carbs_g": eff_targets["carbs_g"],
-            "remaining_carbs_g": round(eff_targets["carbs_g"] - totals["carbs_g"], 1),
-        }
+    if eff_targets:
+        progress = {}
+        for key in TOTALS:
+            progress[f"target_{key}"] = eff_targets[key]
+            progress[f"remaining_{key}"] = round(eff_targets[key] - totals[key], 1)
 
     return {
         "date": day,
         "meal_file": str(mpath.relative_to(mpath.parents[2])).replace("\\", "/"),
         "target_mode": eff_info["mode"],
+        "target_effective_from": eff_info["target_effective_from"],
+        "is_before_target_effective_date": eff_info["is_before_target_effective_date"],
+        "target_warning": eff_info.get("target_warning"),
         "day_type": eff_info["day_type"],
         "workouts": eff_info["workouts"],
         "base_targets": eff_info["base_targets"],
@@ -120,134 +130,136 @@ def get_day_summary(day: str) -> dict[str, Any]:
     }
 
 
-def append_items(
-    day: str,
-    time_str: str,
-    meal_type: str,
-    items: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    mpath = meal_file_for_date(day)
-    rows = read_csv_rows(mpath)
-    added: list[dict[str, Any]] = []
+def meal_row(day: str, time_str: str, meal_type: str, item: dict) -> dict[str, str]:
+    if not isinstance(item, dict) or not isinstance(item.get("food_name"), str):
+        raise ValueError("每条餐食都需要 food_name")
+    name = sanitize_csv_text(item["food_name"])
+    if not name:
+        raise ValueError("food_name 不能为空")
+    grams = valid_number(item.get("grams"), "grams", positive=True)
+    source = item.get("source_tier") or item.get("tier")
+    if source not in SOURCES:
+        raise ValueError(f"source_tier 必须是 {', '.join(SOURCES)} 之一")
+    kind = item.get("meal_type") or meal_type
+    if kind not in MEAL_TYPES:
+        raise ValueError(f"无效餐次 {kind}")
+    keys = PER_100[:-1] if any(k in item for k in PER_100[:-1]) else TOTALS[:-1]
+    missing = [k for k in keys if k not in item]
+    if missing:
+        raise ValueError(f"{name} 缺少营养值 {', '.join(missing)}")
+    other_group = TOTALS[:-1] if keys == PER_100[:-1] else PER_100[:-1]
+    if any(k in item for k in other_group):
+        raise ValueError("请使用同一组每 100g 营养值或整份营养值")
+    per_100 = keys == PER_100[:-1]
+    ratio = grams / 100 if per_100 else 1.0
+    row = {
+        "date": day, "time": time_str, "meal_type": kind, "food_name": name,
+        "grams": f"{grams:.1f}", "source_tier": source, "note": sanitize_csv_text(item.get("note")),
+    }
+    if float(row["grams"]) == 0:
+        raise ValueError("克重保留一位小数后必须大于 0")
+    for key, field in zip(keys, TOTALS[:-1]):
+        amount = valid_number(item[key], key) * ratio
+        row[field] = f"{valid_number(amount, field):.1f}"
+    if "fiber_100g" in item and "fiber_g" in item:
+        raise ValueError("膳食纤维请只提供 fiber_100g 或 fiber_g 其中一项")
+    if "fiber_100g" in item:
+        fiber = valid_number(item["fiber_100g"], "fiber_100g") * grams / 100
+    else:
+        fiber = valid_number(item.get("fiber_g", 0), "fiber_g")
+    row["fiber_g"] = f"{valid_number(fiber, 'fiber_g'):.1f}"
+    return row
 
+
+def append_items(rows: list[dict], day: str, time_str: str, meal_type: str,
+                 items: list[dict], allow_duplicate: bool = False) -> list[dict]:
+    if not isinstance(items, list) or not items:
+        raise ValueError("--items-json 必须是非空 JSON 数组")
+    added = []
+    fields = ("date", "time", "meal_type", "food_name")
     for item in items:
-        grams = _f(item.get("grams"))
-        if grams <= 0:
-            raise ValueError(f"食物 {item.get('food_name')} 的克重必须 > 0")
-        ratio = grams / 100.0
-        if "calories_kcal" in item and "kcal_100g" not in item:
-            kcal = round(_f(item["calories_kcal"]), 1)
-            protein = round(_f(item.get("protein_g")), 1)
-            fat = round(_f(item.get("fat_g")), 1)
-            carbs = round(_f(item.get("carbs_g")), 1)
-            fiber = round(_f(item.get("fiber_g")), 1)
-        else:
-            kcal = round(_f(item.get("kcal_100g")) * ratio, 1)
-            protein = round(_f(item.get("protein_100g")) * ratio, 1)
-            fat = round(_f(item.get("fat_100g")) * ratio, 1)
-            carbs = round(_f(item.get("carbs_100g")) * ratio, 1)
-            fiber = round(_f(item.get("fiber_100g")) * ratio, 1)
-
-        row = {
-            "date": day,
-            "time": time_str,
-            "meal_type": item.get("meal_type") or meal_type,
-            "food_name": str(item["food_name"]).strip(),
-            "grams": f"{grams:.1f}",
-            "calories_kcal": f"{kcal:.1f}",
-            "protein_g": f"{protein:.1f}",
-            "fat_g": f"{fat:.1f}",
-            "carbs_g": f"{carbs:.1f}",
-            "fiber_g": f"{fiber:.1f}",
-            "source_tier": str(item.get("source_tier", "tier2_cfcd")).strip(),
-            "note": str(item.get("note", "")).strip(),
-        }
+        row = meal_row(day, time_str, meal_type, item)
+        if not allow_duplicate and any(
+            all(r[k] == row[k] for k in fields) and float(r["grams"]) == float(row["grams"])
+            for r in rows if r["date"] == day
+        ):
+            raise ValueError(f"{row['food_name']} 记录重复，确需追加请使用 --allow-duplicate")
         rows.append(row)
         added.append(row)
-
-    write_csv_rows(mpath, MEAL_HEADERS, rows)
     return added
 
 
-def update_row(day: str, row_index_1based: int, new_grams: float, note: str | None) -> dict[str, Any]:
-    mpath = meal_file_for_date(day)
-    rows = read_csv_rows(mpath)
-    idx = row_index_1based - 1
-    if not (0 <= idx < len(rows)):
-        raise ValueError(f"行号 {row_index_1based} 不存在（当前共 {len(rows)} 行）")
-    r = rows[idx]
-    old_grams = _f(r.get("grams"))
-    if old_grams <= 0 or new_grams <= 0:
-        raise ValueError("原克重和新克重必须 > 0")
-    scale = new_grams / old_grams
-    r["grams"] = f"{new_grams:.1f}"
-    for k in ("calories_kcal", "protein_g", "fat_g", "carbs_g", "fiber_g"):
-        r[k] = f"{round(_f(r.get(k)) * scale, 1):.1f}"
-    if note is not None:
-        r["note"] = note.strip()
-    write_csv_rows(mpath, MEAL_HEADERS, rows)
-    return r
-
-
-def delete_row(day: str, row_index_1based: int) -> dict[str, Any]:
-    mpath = meal_file_for_date(day)
-    rows = read_csv_rows(mpath)
-    idx = row_index_1based - 1
-    if not (0 <= idx < len(rows)):
-        raise ValueError(f"行号 {row_index_1based} 不存在（当前共 {len(rows)} 行）")
-    removed = rows.pop(idx)
-    write_csv_rows(mpath, MEAL_HEADERS, rows)
-    return removed
+def edit_row(rows: list[dict], day: str, number: int, grams: float | None, note: str) -> dict:
+    if not 1 <= number <= len(rows):
+        raise ValueError(f"行号 {number} 不存在（当前共 {len(rows)} 行）")
+    row = rows[number - 1]
+    if row["date"] != day:
+        raise ValueError(f"该行实际日期为 {row['date']}，请明确传入对应的 --date")
+    if grams is None:
+        return rows.pop(number - 1)
+    grams = valid_number(grams, "--grams", positive=True)
+    scale = grams / valid_number(row["grams"], "原克重", positive=True)
+    row["grams"] = f"{grams:.1f}"
+    if float(row["grams"]) == 0:
+        raise ValueError("克重保留一位小数后必须大于 0")
+    for key in TOTALS:
+        row[key] = f"{valid_number(_f(row.get(key)) * scale, key):.1f}"
+    row["note"] = sanitize_csv_text(note) if note else sanitize_csv_text(row.get("note", ""))
+    return row
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="记录饮食与肌酸并计算当日精确汇总")
     parser.add_argument("--date", default="", help="日期 YYYY-MM-DD（默认今天北京时间）")
     parser.add_argument("--time", default="", help="时间 HH:MM（默认当前北京时间）")
-    parser.add_argument("--meal-type", default="", choices=["", "breakfast", "lunch", "dinner", "snack"])
-    parser.add_argument("--items-json", default="", help="JSON 数组，每项含 food_name/grams/kcal_100g 等")
-    parser.add_argument("--creatine", type=float, default=None, help="打卡肌酸克数，如 5")
+    parser.add_argument("--meal-type", default="", choices=["", *MEAL_TYPES])
+    meal = parser.add_mutually_exclusive_group()
+    meal.add_argument("--items-json", help="JSON 数组，每项含 food_name/grams/kcal_100g 等")
+    creatine = parser.add_mutually_exclusive_group()
+    creatine.add_argument("--set-creatine", type=float, help="修正当日肌酸总克数，可为 0")
+    parser.add_argument("--allow-duplicate", action="store_true", help="确认重复追加")
+    creatine.add_argument("--creatine", type=float, default=None, help="打卡肌酸克数，如 5")
     parser.add_argument("--note", default="", help="肌酸或修正备注")
-    parser.add_argument("--show-date", default="", help="仅查看某日记录和汇总")
-    parser.add_argument("--update-row", type=int, default=None, help="按月表 1-based 行号按比例修正克重")
+    meal.add_argument("--show-date", help="仅查看某日记录和汇总")
+    meal.add_argument("--update-row", type=int, default=None, help="按月表 1-based 行号按比例修正克重")
     parser.add_argument("--grams", type=float, default=None, help="配合 --update-row 使用的新克重")
-    parser.add_argument("--delete-row", type=int, default=None, help="按月表 1-based 行号删除记录")
+    meal.add_argument("--delete-row", type=int, default=None, help="按月表 1-based 行号删除记录")
     args = parser.parse_args()
-
-    now_bj = now_beijing()
-    day = parse_flexible_date(args.show_date or args.date)
-    time_str = args.time.strip() or now_bj.strftime("%H:%M")
-    meal_type = args.meal_type or infer_meal_type(now_bj.hour)
 
     out: dict[str, Any] = {"ok": True}
     try:
-        if args.items_json:
-            items = json.loads(args.items_json)
-            if not isinstance(items, list) or not items:
-                raise ValueError("--items-json 必须是非空 JSON 数组")
-            added = append_items(day, time_str, meal_type, items)
+        now_bj = now_beijing()
+        day = parse_flexible_date(args.show_date or args.date)
+        time_str = validate_time(args.time or now_bj.strftime("%H:%M"))
+        meal_type = args.meal_type or infer_meal_type(int(time_str[:2]))
+        replace = args.set_creatine is not None
+        dose = args.set_creatine if replace else args.creatine
+        if args.show_date is not None and dose is not None:
+            raise ValueError("--show-date 仅供查看，不能同时打卡肌酸")
+        if (args.update_row is None) != (args.grams is None):
+            raise ValueError("--update-row 与 --grams 必须配合使用")
+        path = meal_file_for_date(day)
+        rows = read_csv_rows(path)
+        if args.items_json is not None:
+            added = append_items(rows, day, time_str, meal_type, json.loads(args.items_json), args.allow_duplicate)
             out["meal_added"] = added
-            out["meal_subtotal"] = {
-                "calories_kcal": round(sum(_f(r["calories_kcal"]) for r in added), 1),
-                "protein_g": round(sum(_f(r["protein_g"]) for r in added), 1),
-                "fat_g": round(sum(_f(r["fat_g"]) for r in added), 1),
-                "carbs_g": round(sum(_f(r["carbs_g"]) for r in added), 1),
-                "fiber_g": round(sum(_f(r["fiber_g"]) for r in added), 1),
-            }
-
-        if args.creatine is not None:
-            if args.creatine <= 0:
-                raise ValueError("--creatine 必须 > 0")
-            out["creatine_updated"] = log_creatine(day, args.creatine, args.note)
-
+            out["meal_subtotal"] = {k: round(sum(float(r[k]) for r in added), 1) for k in TOTALS}
         if args.update_row is not None:
-            if args.grams is None:
-                raise ValueError("--update-row 需要配合 --grams")
-            out["row_updated"] = update_row(day, args.update_row, args.grams, args.note or None)
-
+            out["row_updated"] = edit_row(rows, day, args.update_row, args.grams, args.note)
         if args.delete_row is not None:
-            out["row_deleted"] = delete_row(day, args.delete_row)
-
+            out["row_deleted"] = edit_row(rows, day, args.delete_row, None, "")
+        changed = any(v is not None for v in (args.items_json, args.update_row, args.delete_row))
+        if dose is not None:
+            out["creatine_updated"], supplements = prepare_creatine(
+                day, dose, args.note, replace=replace, allow_duplicate=args.allow_duplicate,
+            )
+        if changed:
+            with rollback_on_error(path):
+                write_csv_rows(path, MEAL_HEADERS, rows)
+                if dose is not None:
+                    write_csv_rows(SUPPLEMENTS_PATH, SUPPLEMENTS_HEADERS, supplements)
+        elif dose is not None:
+            write_csv_rows(SUPPLEMENTS_PATH, SUPPLEMENTS_HEADERS, supplements)
         out["summary"] = get_day_summary(day)
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)

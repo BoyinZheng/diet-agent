@@ -10,8 +10,17 @@
 
 1. **云端拍照记餐（不依赖电脑开机）**：在 iPhone 上用 Google Antigravity（选 `Remote` 绑定本仓库），发餐食照或配料表照 → Agent 按三级食物库查表估算、自动写入 `data/meals/YYYY-MM.csv` 并 `git push`，返回本餐拆解、今日缺口与下顿增肌建议。
 2. **体脂秤每周 1 张截图批量录入**：每周复盘时截 1 张「康乐达日记」历史记录图发给云端 Agent → 自动批量去重写入 `data/body_metrics.csv`。
-3. **方法 B 动态训练日/休息日碳水目标 & 趋势校准**：按 Katch-McArdle 公式计算非训练日基底（`BMR × 1.40 + 200 kcal`），录入当日训练后自动按肌群/组数/强度叠加训练消耗与增肌额外盈余（全部补碳水）；满 14 天后由 `weekly_review.py` 基于 7 日均重增速给出微调建议，经你确认后更新 `config/profile.json`。
+3. **方法 B 训练日/休息日动态目标（脂肪按至少 0.8 g/kg 与基底热量 25% 计算，纤维参考 14 g/1000 kcal）及趋势校准**：按 Katch-McArdle 公式计算非训练日基底（`BMR × 1.40 + 200 kcal`），录入当日训练后自动按肌群/组数/强度叠加训练消耗与增肌额外盈余（全部补碳水）；由 `weekly_review.py` 基于 21 日自然日 OLS 趋势、完整饮食记录和执行度给出微调建议，经你确认后更新 `config/profile.json`。
 4. **在线看板**：打开 GitHub Pages 即可查看当日训练日/休息日动态目标、热量/蛋白质/脂肪/碳水进度、肌酸打卡、当日训练明细与近 30 天体重/体脂趋势。
+
+## 本地验证
+
+运行纯标准库 Python 测试与 Node.js 看板测试：
+
+```powershell
+python -B -m unittest discover -s tests -v
+node tests/test_dashboard.js index.html
+```
 
 ## 目录结构
 

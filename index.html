@@ -84,6 +84,15 @@
       color: #b45309;
     }
 
+    #load-warning {
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      border-radius: 10px;
+      background: #fff0e7;
+      color: #922f12;
+      overflow-wrap: anywhere;
+    }
+
     .badge.train {
       background: #dbeafe;
       color: #1d4ed8;
@@ -257,13 +266,14 @@
       </div>
       <div class="controls">
         <span class="badge" id="phase-badge">增肌期</span>
-        <span class="badge rest" id="day-type-badge">休息日</span>
+        <span class="badge rest" id="day-type-badge">加载中</span>
         <span class="badge warn" id="creatine-badge">肌酸: --</span>
         <input type="date" id="date-picker" aria-label="选择日期" />
         <button id="refresh-btn" type="button">刷新数据</button>
       </div>
     </header>
 
+    <div role="alert" id="load-warning" hidden></div>
     <section class="grid-top">
       <div class="card">
         <div class="card-label">
@@ -330,10 +340,10 @@
     <section class="card" style="margin-bottom:16px;">
       <h2 class="section-title">
         <span id="workout-table-title">当日健身训练</span>
-        <span style="font-size:12px;font-weight:400;color:var(--text-muted);" id="workout-meta">休息日</span>
+        <span style="font-size:12px;font-weight:400;color:var(--text-muted);" id="workout-meta">加载中</span>
       </h2>
       <div class="table-scroll" id="workout-table-container">
-        <div class="empty-state">当日未记录训练（休息日），按方法 B 执行基底热量目标。</div>
+        <div class="empty-state">正在读取训练记录…</div>
       </div>
     </section>
 
@@ -393,72 +403,68 @@
       meals: [],
       bodyMetrics: [],
       supplements: [],
-      workouts: []
+      workouts: [],
+      errors: new Set()
     };
 
     function getBeijingToday() {
-      const now = new Date();
-      const utc = now.getTime() + now.getTimezoneOffset() * 60000;
-      const bj = new Date(utc + 8 * 3600000);
-      return bj.toISOString().slice(0, 10);
+      return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
     }
 
-    function shiftDate(dateStr, deltaDays) {
-      const [y, m, d] = dateStr.split("-").map(Number);
-      const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
-      return dt.toISOString().slice(0, 10);
-    }
+      function shiftDate(dateStr, deltaDays) {
+        const [y, m, d] = dateStr.split("-").map(Number);
+        const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+        return dt.toISOString().slice(0, 10);
+      }
+
+      function getBodyMetricsThroughDay(dayStr, rows) {
+        const start = shiftDate(dayStr, -6);
+        return rows.filter(row => row.date >= start && row.date <= dayStr);
+      }
 
     function parseCSV(text) {
-      const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(l => l.trim().length > 0);
-      if (lines.length < 2) return [];
-      const parseLine = (line) => {
-        const res = [];
-        let cur = "";
-        let inQuotes = false;
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (ch === '"') {
-            if (inQuotes && line[i + 1] === '"') { cur += '"'; i++; }
-            else { inQuotes = !inQuotes; }
-          } else if (ch === "," && !inQuotes) {
-            res.push(cur);
-            cur = "";
+      const rows = [];
+      let row = [], field = "", quoted = false;
+      const input = text.replace(/^\uFEFF/, "");
+      for (let i = 0; i <= input.length; i++) {
+        const ch = input[i];
+        if (ch === '"') {
+          if (quoted && input[i + 1] === '"') {
+            field += '"';
+            i++;
           } else {
-            cur += ch;
+            quoted = !quoted;
           }
+        } else if (ch === undefined || (!quoted && (ch === "\r" || ch === "\n"))) {
+          if (row.length || field.trim()) rows.push([...row, field]);
+          if (ch === "\r" && input[i + 1] === "\n") i++;
+          row = [];
+          field = "";
+        } else if (!quoted && ch === ",") {
+          row.push(field);
+          field = "";
+        } else {
+          field += ch;
         }
-        res.push(cur);
-        return res;
-      };
-      const headers = parseLine(lines[0]).map(h => h.trim());
-      return lines.slice(1).map(line => {
-        const vals = parseLine(line);
-        const obj = {};
-        headers.forEach((h, i) => { obj[h] = (vals[i] ?? "").trim(); });
-        return obj;
-      });
+      }
+      if (quoted) throw new Error("CSV 引号未闭合");
+      const headers = rows.shift() || [];
+      return rows.map(values => Object.fromEntries(headers.map((key, i) => [key.trim(), values[i] ?? ""])));
     }
 
-    async function fetchTextOptional(url) {
+    async function fetchOptional(url, format) {
       try {
-        const res = await fetch(`${url}?t=${Date.now()}`, { cache: "no-store" });
-        if (!res.ok) return "";
-        return await res.text();
-      } catch {
-        return "";
+        const response = await fetch(url + "?t=" + Date.now(), { cache: "no-store" });
+        if (response.status === 404) return { ok: false, missing: true, error: null, data: null };
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return { ok: true, missing: false, error: null, data: await response[format]() };
+      } catch (error) {
+        return { ok: false, missing: false, error: String(error), data: null };
       }
     }
 
-    async function fetchJsonOptional(url) {
-      try {
-        const res = await fetch(`${url}?t=${Date.now()}`, { cache: "no-store" });
-        if (!res.ok) return null;
-        return await res.json();
-      } catch {
-        return null;
-      }
-    }
+    function fetchTextOptional(url) { return fetchOptional(url, "text"); }
+    function fetchJsonOptional(url) { return fetchOptional(url, "json"); }
 
     function getRecentMonths(anchorDate) {
       const months = new Set();
@@ -469,7 +475,9 @@
       return Array.from(months).sort();
     }
 
+    let loadSequence = 0;
     async function loadAllData(anchorDate) {
+      const sequence = ++loadSequence;
       const months = getRecentMonths(anchorDate);
       const [profile, bodyTxt, supTxt, workoutTxt, ...mealTexts] = await Promise.all([
         fetchJsonOptional("./config/profile.json"),
@@ -479,75 +487,93 @@
         ...months.map(ym => fetchTextOptional(`./data/meals/${ym}.csv`))
       ]);
 
-      state.profile = profile;
-      state.bodyMetrics = parseCSV(bodyTxt).filter(r => r.date && r.weight_kg).sort((a, b) => a.date.localeCompare(b.date));
-      state.supplements = parseCSV(supTxt).filter(r => r.date);
-      state.workouts = parseCSV(workoutTxt).filter(r => r.date);
-      state.meals = mealTexts.flatMap(t => parseCSV(t)).filter(r => r.date);
+      if (sequence !== loadSequence) return false;
+      state.errors = new Set();
+      function readTable(result, label) {
+        if (result.missing) return [];
+        try {
+          if (!result.ok) throw new Error(result.error);
+          return parseCSV(result.data).filter(row => row.date);
+        } catch {
+          state.errors.add(label);
+          return [];
+        }
+      }
+      if (!profile.ok || !profile.data) state.errors.add("目标配置");
+      state.profile = profile.data;
+      state.bodyMetrics = readTable(bodyTxt, "体态").filter(r => r.weight_kg).sort((a, b) => a.date.localeCompare(b.date));
+      state.supplements = readTable(supTxt, "补剂");
+      state.workouts = readTable(workoutTxt, "训练");
+      state.meals = mealTexts.flatMap((result, i) => readTable(result, months[i] + " 饮食"));
+      const warning = document.getElementById("load-warning");
+      warning.hidden = state.errors.size === 0;
+      warning.textContent = warning.hidden ? "" : Array.from(state.errors).join("、") + "数据加载失败，请刷新重试。";
+      return true;
     }
 
     function getEffectiveTargetsForDay(dayStr, profile) {
       const targets = profile?.targets || {};
       const goal = profile?.goal || {};
-      const mode = targets.mode || goal.target_mode || "method_b_dynamic";
+      const mode = targets.mode || goal.target_mode || "legacy_flat";
+      const dynamic = mode === "method_b_dynamic";
       const dayWorkouts = state.workouts.filter(w => w.date === dayStr);
-      const isTraining = dayWorkouts.length > 0;
-
-      if (!targets.initialized || !targets.calories_kcal) {
-        return { initialized: false, mode, isTraining, dayWorkouts };
-      }
-
+      const missingBurn = dayWorkouts.some(w => !String(w.estimated_burn_kcal ?? "").trim());
+      const unavailable = state.errors.has("训练") || (dynamic && missingBurn);
+      const strength = dayWorkouts.filter(w => w.workout_type !== "cardio");
+      const sum = (rows, key) => rows.reduce((total, row) => total + (Number(row[key]) || 0), 0);
+      const eligible = sum(strength, "total_sets") >= 6 || sum(strength, "duration_min") >= 20;
+      const extra = dynamic && (goal.phase || "bulk").toLowerCase() === "bulk" && eligible
+        ? Math.round(Number(goal.training_extra_surplus_kcal ?? 100)) : 0;
+      const burnKcal = Math.round(sum(dayWorkouts, "estimated_burn_kcal") / 10) * 10;
+      const bonusKcal = dynamic ? burnKcal + extra : 0;
+      const before = Boolean(targets.baseline_date && dayStr < targets.baseline_date);
+      const info = {
+        initialized: false, mode, isTraining: unavailable ? null : dayWorkouts.length > 0,
+        dayWorkouts, burnKcal, bonusKcal, extra, unavailable,
+        target_effective_from: targets.baseline_date || null, is_before_target_effective_date: before,
+        calories_kcal: null
+      };
+      if (!targets.initialized || !targets.calories_kcal || unavailable || before) return info;
       const baseKcal = Number(targets.calories_kcal);
-      const baseP = Number(targets.protein_g);
-      const baseF = Number(targets.fat_g);
-      const baseC = Number(targets.carbs_g);
-
-      let burnKcal = 0;
-      let bonusKcal = 0;
-      dayWorkouts.forEach(w => {
-        burnKcal += Math.round(parseFloat(w.estimated_burn_kcal) || 0);
-        bonusKcal += Math.round(parseFloat(w.calorie_bonus_kcal) || 0);
-      });
-      if (mode !== "method_b_dynamic") bonusKcal = 0;
-
-      const effKcal = baseKcal + bonusKcal;
-      const effC = Math.round(Math.max(0, effKcal - baseP * 4 - baseF * 9) / 4);
+      const protein = Number(targets.protein_g);
+      const fat = Number(targets.fat_g);
+      const kcal = baseKcal + bonusKcal;
+      const carbs = dynamic ? Math.round(Math.max(0, kcal - protein * 4 - fat * 9) / 4) : Number(targets.carbs_g);
       return {
-        initialized: true,
-        mode,
-        isTraining,
-        dayWorkouts,
-        baseKcal,
-        burnKcal,
-        bonusKcal,
-        calories_kcal: effKcal,
-        protein_g: baseP,
-        fat_g: baseF,
-        carbs_g: effC,
-        bonusCarbs: effC - baseC
+        ...info, initialized: true, baseKcal, calories_kcal: kcal, protein_g: protein, fat_g: fat,
+        carbs_g: carbs, bonusCarbs: carbs - Number(targets.carbs_g),
+        fiber_g: Math.round(kcal * Number(goal.fiber_g_per_1000kcal ?? 14) / 1000)
       };
     }
 
     function render(selectedDate) {
       const profile = state.profile;
-      const targets = profile?.targets || {};
       const goal = profile?.goal || {};
       const eff = getEffectiveTargetsForDay(selectedDate, profile);
 
       document.getElementById("phase-badge").textContent = PHASE_LABELS[goal.phase] || "饮食追踪";
 
       const dayTypeBadge = document.getElementById("day-type-badge");
-      if (eff.isTraining) {
-        dayTypeBadge.textContent = eff.bonusKcal > 0 ? `训练日 +${eff.bonusKcal} kcal` : "训练日";
+      const mealError = state.errors.has(selectedDate.slice(0, 7) + " 饮食");
+      let targetStatus = "等待首次体脂秤同步";
+      if (eff.is_before_target_effective_date) targetStatus = "早于当前目标生效日 " + eff.target_effective_from;
+      if (eff.unavailable) targetStatus = "训练数据不可用，无法计算当日目标";
+      if (!profile) targetStatus = "目标配置不可用";
+      if (eff.unavailable) {
+        dayTypeBadge.textContent = "训练数据不可用";
+        dayTypeBadge.className = "badge warn";
+      } else if (eff.isTraining) {
+        dayTypeBadge.textContent = eff.initialized && eff.bonusKcal > 0 ? `训练日 +${eff.bonusKcal} kcal` : "训练日";
         dayTypeBadge.className = "badge train";
       } else {
-        dayTypeBadge.textContent = "休息日 · 基底";
+        dayTypeBadge.textContent = eff.initialized ? "休息日 · 基底" : "休息日";
         dayTypeBadge.className = "badge rest";
       }
 
+      document.getElementById("profile-summary").textContent = targetStatus;
       if (profile?.user) {
         const u = profile.user;
-        let tStr = "等待首次体脂秤同步后自动计算每日热量与宏量目标";
+        let tStr = targetStatus;
         if (eff.initialized) {
           if (eff.mode === "method_b_dynamic") {
             tStr = eff.isTraining
@@ -567,42 +593,41 @@
       const protein = sum("protein_g");
       const fat = sum("fat_g");
       const carbs = sum("carbs_g");
+      const fiber = sum("fiber_g");
 
       document.getElementById("kcal-val").innerHTML = `${kcal.toFixed(0)} <small style="font-size:14px;font-weight:500;">kcal</small>`;
       document.getElementById("protein-val").innerHTML = `${protein.toFixed(1)} <small style="font-size:14px;font-weight:500;">g</small>`;
       document.getElementById("cf-val").innerHTML = `${carbs.toFixed(0)} / ${fat.toFixed(0)} <small style="font-size:14px;font-weight:500;">g</small>`;
 
-      if (eff.initialized && eff.calories_kcal) {
-        const kcalPct = Math.min(100, Math.round((kcal / eff.calories_kcal) * 100));
-        const proPct = Math.min(100, Math.round((protein / eff.protein_g) * 100));
-        const carbPct = Math.min(100, Math.round((carbs / eff.carbs_g) * 100));
-        document.getElementById("kcal-pct").textContent = `${kcalPct}%`;
-        document.getElementById("kcal-bar").style.width = `${kcalPct}%`;
+      if (eff.initialized && !mealError) {
+        const percent = (amount, target) => target > 0 ? Math.round(amount / target * 100) : 0;
+        const kcalPct = percent(kcal, eff.calories_kcal);
+        const proPct = percent(protein, eff.protein_g);
+        const carbPct = percent(carbs, eff.carbs_g);
+        document.getElementById("kcal-pct").textContent = kcalPct + "%";
+        document.getElementById("kcal-bar").style.width = Math.min(100, kcalPct) + "%";
         const remKcal = eff.calories_kcal - kcal;
-        const targetLabel = eff.mode === "method_b_dynamic"
-          ? (eff.isTraining ? `训练日目标 ${eff.calories_kcal}` : `休息日目标 ${eff.calories_kcal}`)
-          : `目标 ${eff.calories_kcal}`;
         document.getElementById("kcal-sub").textContent = remKcal >= 0
-          ? `${targetLabel} kcal · 还差 ${remKcal.toFixed(0)} kcal`
-          : `${targetLabel} kcal · 超出 ${Math.abs(remKcal).toFixed(0)} kcal`;
-
-        document.getElementById("protein-pct").textContent = `${proPct}%`;
-        document.getElementById("protein-bar").style.width = `${proPct}%`;
+          ? "目标 " + eff.calories_kcal + " kcal · 还差 " + remKcal.toFixed(0) + " kcal"
+          : "目标 " + eff.calories_kcal + " kcal · 超出 " + Math.abs(remKcal).toFixed(0) + " kcal";
+        document.getElementById("protein-pct").textContent = proPct + "%";
+        document.getElementById("protein-bar").style.width = Math.min(100, proPct) + "%";
         const remP = eff.protein_g - protein;
         document.getElementById("protein-sub").textContent = remP >= 0
-          ? `目标 ${eff.protein_g}g · 还差 ${remP.toFixed(1)}g`
-          : `目标 ${eff.protein_g}g · 已超额 +${Math.abs(remP).toFixed(1)}g`;
-
-        document.getElementById("macro-ratio").textContent = `碳水 ${carbPct}%`;
-        document.getElementById("carbs-bar").style.width = `${carbPct}%`;
-        const bonusNote = eff.bonusCarbs > 0 ? ` (含训练+${eff.bonusCarbs}g)` : "";
-        document.getElementById("cf-sub").textContent = `目标 碳水 ${eff.carbs_g}g${bonusNote} / 脂肪 ${eff.fat_g}g`;
+          ? "目标 " + eff.protein_g + "g · 还差 " + remP.toFixed(1) + "g"
+          : "目标 " + eff.protein_g + "g · 已超额 +" + Math.abs(remP).toFixed(1) + "g";
+        document.getElementById("macro-ratio").textContent = "碳水 " + carbPct + "%";
+        document.getElementById("carbs-bar").style.width = Math.min(100, carbPct) + "%";
+        document.getElementById("cf-sub").textContent = "目标 碳水 " + eff.carbs_g + "g / 脂肪 " + eff.fat_g + "g · 纤维 " + fiber.toFixed(1) + " / " + eff.fiber_g + "g";
       } else {
         document.getElementById("kcal-pct").textContent = "--";
         document.getElementById("protein-pct").textContent = "--";
-        document.getElementById("kcal-sub").textContent = "目标未初始化（录入首次体重/体脂后自动计算）";
-        document.getElementById("protein-sub").textContent = "待初始化目标";
-        document.getElementById("cf-sub").textContent = "碳水 / 脂肪（g）";
+        document.getElementById("macro-ratio").textContent = "--";
+        for (const id of ["kcal-bar", "protein-bar", "carbs-bar"]) document.getElementById(id).style.width = "0%";
+        if (mealError) for (const id of ["kcal-val", "protein-val", "cf-val"]) document.getElementById(id).textContent = "--";
+        document.getElementById("kcal-sub").textContent = mealError ? "饮食数据不可用" : targetStatus;
+        document.getElementById("protein-sub").textContent = "--";
+        document.getElementById("cf-sub").textContent = mealError ? "--" : "纤维 " + fiber.toFixed(1) + "g";
       }
 
       // Creatine badge
@@ -610,7 +635,10 @@
       const creatineG = parseFloat(sup?.creatine_g) || 0;
       const creatineTarget = goal.creatine_daily_target_g || 5;
       const cBadge = document.getElementById("creatine-badge");
-      if (creatineG >= creatineTarget) {
+      if (state.errors.has("补剂")) {
+        cBadge.textContent = "补剂数据不可用";
+        cBadge.className = "badge warn";
+      } else if (creatineG >= creatineTarget) {
         cBadge.textContent = `肌酸 ${creatineG.toFixed(0)}g ✓`;
         cBadge.className = "badge";
       } else {
@@ -619,39 +647,46 @@
       }
 
       // Body metrics card
-      if (state.bodyMetrics.length > 0) {
-        const latest = state.bodyMetrics[state.bodyMetrics.length - 1];
+      const availableBody = state.bodyMetrics.filter(r => r.date <= selectedDate);
+      if (availableBody.length > 0) {
+        const latest = availableBody[availableBody.length - 1];
         const w = parseFloat(latest.weight_kg);
         const bf = latest.body_fat_pct ? `${parseFloat(latest.body_fat_pct).toFixed(1)}%` : "未测";
-        const last7 = state.bodyMetrics.slice(-7).map(r => parseFloat(r.weight_kg));
-        const avg7 = last7.reduce((a, b) => a + b, 0) / last7.length;
+        const last7 = getBodyMetricsThroughDay(selectedDate, availableBody).map(r => parseFloat(r.weight_kg));
+        const average = last7.length
+          ? `7 日均重 ${(last7.reduce((a, b) => a + b, 0) / last7.length).toFixed(2)} kg（${last7.length} 次）`
+          : "近 7 日无称重";
         document.getElementById("body-date").textContent = latest.date;
         document.getElementById("weight-val").innerHTML = `${w.toFixed(1)} <small style="font-size:14px;font-weight:500;">kg</small>`;
-        document.getElementById("body-sub").textContent = `体脂 ${bf} · 近${last7.length}次均重 ${avg7.toFixed(2)} kg`;
+        document.getElementById("body-sub").textContent = `体脂 ${bf} · ${average}`;
       } else {
         document.getElementById("body-date").textContent = "未同步";
         document.getElementById("weight-val").innerHTML = `-- <small style="font-size:14px;font-weight:500;">kg</small>`;
-        document.getElementById("body-sub").textContent = "发一张康乐达历史截图给云端 Agent 即可批量录入";
+        document.getElementById("body-sub").textContent = state.errors.has("体态") ? "体态数据不可用" : "发一张康乐达历史截图给云端 Agent 即可批量录入";
       }
 
       // Workout table
       document.getElementById("workout-table-title").textContent = `${selectedDate} 健身训练`;
       const workoutWrap = document.getElementById("workout-table-container");
-      if (eff.dayWorkouts.length === 0) {
+      if (eff.unavailable) {
+        document.getElementById("workout-meta").textContent = "数据不可用";
+        workoutWrap.textContent = "请刷新或核对训练消耗记录。";
+      } else if (eff.dayWorkouts.length === 0) {
         document.getElementById("workout-meta").textContent = "休息日 · 无训练加成";
-        workoutWrap.innerHTML = `<div class="empty-state">${selectedDate} 未记录训练（休息日），按方法 B 执行基底热量与碳水目标。</div>`;
+        workoutWrap.innerHTML = `<div class="empty-state">${selectedDate} 未记录训练。</div>`;
       } else {
-        const totalSets = eff.dayWorkouts.reduce((a, r) => a + (parseInt(r.total_sets, 10) || 0), 0);
-        document.getElementById("workout-meta").textContent = `${eff.dayWorkouts.length} 次训练 · 共 ${totalSets} 组 · 消耗 ${eff.burnKcal} kcal / 碳水加成 +${eff.bonusKcal} kcal`;
+        const totalSets = eff.dayWorkouts.reduce((a, r) => a + (r.workout_type === "cardio" ? 0 : Number(r.total_sets) || 0), 0);
+        document.getElementById("workout-meta").textContent = `${eff.dayWorkouts.length} 次训练 · 共 ${totalSets} 组 · 估算消耗 ${eff.burnKcal} kcal` + (eff.initialized ? ` / 加成 +${eff.bonusKcal} kcal` : "");
+        const firstStrength = eff.dayWorkouts.find(w => w.workout_type !== "cardio");
         const wRowsHtml = eff.dayWorkouts.map(w => `
           <tr>
-            <td>${w.time || "--"}</td>
-            <td><span class="meal-tag">${WORKOUT_TYPE_LABELS[w.workout_type] || w.workout_type}</span></td>
+            <td>${escapeHtml(w.time || "--")}</td>
+            <td><span class="meal-tag">${escapeHtml(WORKOUT_TYPE_LABELS[w.workout_type] || w.workout_type)}</span></td>
             <td><strong>${escapeHtml(w.target_muscles || "--")}</strong>${w.exercises ? `<div style="font-size:11px;color:var(--text-muted);">${escapeHtml(w.exercises)}</div>` : ""}${w.note ? `<div style="font-size:11px;color:var(--text-muted);">备注：${escapeHtml(w.note)}</div>` : ""}</td>
-            <td class="num">${w.total_sets || 0} 组</td>
-            <td class="num">${INTENSITY_LABELS[w.intensity] || w.intensity || "--"}${w.estimated_rpe ? ` (RPE ${w.estimated_rpe})` : ""}</td>
-            <td class="num">${w.estimated_burn_kcal || 0} kcal</td>
-            <td class="num"><strong>+${w.calorie_bonus_kcal || 0} kcal</strong></td>
+            <td class="num">${escapeHtml(w.total_sets || 0)} 组</td>
+            <td class="num">${escapeHtml(INTENSITY_LABELS[w.intensity] || w.intensity || "--")}${w.estimated_rpe ? ` (RPE ${escapeHtml(w.estimated_rpe)})` : ""}</td>
+            <td class="num">${escapeHtml(w.estimated_burn_kcal || 0)} kcal</td>
+            <td class="num"><strong>${eff.initialized ? `+${eff.mode === "method_b_dynamic" ? (Number(w.estimated_burn_kcal) || 0) + (w === firstStrength ? eff.extra : 0) : 0} kcal` : "--"}</strong></td>
           </tr>
         `).join("");
         workoutWrap.innerHTML = `
@@ -672,13 +707,16 @@
       document.getElementById("meal-table-title").textContent = `${selectedDate} 饮食流水`;
       document.getElementById("meal-count").textContent = `${dayMeals.length} 条记录`;
       const tableWrap = document.getElementById("meal-table-container");
-      if (dayMeals.length === 0) {
+      if (mealError) {
+        document.getElementById("meal-count").textContent = "--";
+        tableWrap.textContent = "饮食数据加载失败，请刷新重试。";
+      } else if (dayMeals.length === 0) {
         tableWrap.innerHTML = `<div class="empty-state">${selectedDate} 暂无饮食记录。在手机端 Antigravity 发一张餐食照片即可自动入账。</div>`;
       } else {
         const rowsHtml = dayMeals.map(r => `
           <tr>
-            <td>${r.time || "--"}</td>
-            <td><span class="meal-tag">${MEAL_LABELS[r.meal_type] || r.meal_type}</span></td>
+            <td>${escapeHtml(r.time || "--")}</td>
+            <td><span class="meal-tag">${escapeHtml(MEAL_LABELS[r.meal_type] || r.meal_type)}</span></td>
             <td><strong>${escapeHtml(r.food_name)}</strong>${r.note ? `<div style="font-size:11px;color:var(--text-muted);">${escapeHtml(r.note)}</div>` : ""}</td>
             <td class="num">${parseFloat(r.grams || 0).toFixed(0)}g</td>
             <td class="num"><strong>${parseFloat(r.calories_kcal || 0).toFixed(0)}</strong></td>
@@ -760,10 +798,13 @@
         }
       ];
       if (targets.initialized && targets.calories_kcal) {
-        const targetSeries = days.map(d => getEffectiveTargetsForDay(d, profile).calories_kcal);
+        const targetSeries = days.map(d => {
+          const info = getEffectiveTargetsForDay(d, profile);
+          return info.is_before_target_effective_date || info.unavailable ? null : info.calories_kcal;
+        });
         dietDatasets.push({
           type: "line",
-          label: targets.mode === "method_b_dynamic" ? "动态目标热量 (方法B)" : "目标热量",
+          label: (targets.mode || profile.goal?.target_mode) === "method_b_dynamic" ? "动态目标热量 (方法B)" : "目标热量",
           data: targetSeries,
           borderColor: "rgba(220, 38, 38, 0.55)",
           borderDash: [5, 5],
@@ -804,7 +845,7 @@
           const v = bodyMap[shiftDate(d, -k)]?.w;
           if (v !== undefined) win.push(v);
         }
-        return win.length >= 2 ? Number((win.reduce((a, b) => a + b, 0) / win.length).toFixed(2)) : null;
+        return win.length ? Number((win.reduce((a, b) => a + b, 0) / win.length).toFixed(2)) : null;
       });
 
       const bodyCount = weightSeries.filter(v => v !== null).length;
@@ -866,19 +907,13 @@
     async function boot() {
       const picker = document.getElementById("date-picker");
       picker.value = getBeijingToday();
-      await loadAllData(picker.value);
-      render(picker.value);
-
-      picker.addEventListener("change", async () => {
-        if (!picker.value) return;
-        await loadAllData(picker.value);
-        render(picker.value);
-      });
-
-      document.getElementById("refresh-btn").addEventListener("click", async () => {
-        await loadAllData(picker.value || getBeijingToday());
-        render(picker.value || getBeijingToday());
-      });
+      async function refresh() {
+        const day = picker.value || getBeijingToday();
+        if (await loadAllData(day)) render(day);
+      }
+      picker.addEventListener("change", refresh);
+      document.getElementById("refresh-btn").addEventListener("click", refresh);
+      await refresh();
     }
 
     boot();

@@ -1,7 +1,7 @@
 {
   "user": {
     "sex": "male",
-    "birth_date": "2005-09-03",
+    "birth_year": 2005,
     "height_cm": 180
   },
   "goal": {
@@ -16,15 +16,17 @@
     "min_fat_g_per_kg": 0.8,
     "weekly_gain_pct_min": 0.2,
     "weekly_gain_pct_max": 0.35,
-    "creatine_daily_target_g": 5
+    "creatine_daily_target_g": 5,
+    "target_fat_pct": 0.25,
+    "fiber_g_per_1000kcal": 14
   },
   "targets": {
     "initialized": true,
     "mode": "method_b_dynamic",
     "calories_kcal": 2470,
     "protein_g": 126,
-    "fat_g": 56,
-    "carbs_g": 366,
+    "fat_g": 69,
+    "carbs_g": 336,
     "estimated_rest_tdee_kcal": 2269,
     "estimated_tdee_kcal": 2269,
     "bmr_kcal": 1621,
@@ -33,6 +35,6 @@
     "baseline_body_fat_pct": 17.4,
     "baseline_date": "2026-12-28",
     "updated_at": "2026-12-28",
-    "note": "按体态(70.1kg/17.4%)计算方法B休息日基底（阶段: bulk，休息日盈余/缺口: +200 kcal，力量训练日额外盈余: +100 kcal）"
+    "note": "按 2026-12-28 体态计算方法B休息日基底；脂肪按 25% 热量与 0.8 g/kg 下限取高值。"
   }
 }

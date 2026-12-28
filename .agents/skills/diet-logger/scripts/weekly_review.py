@@ -1,310 +1,278 @@
-"""Baseline target calculator & 7-day rolling trend weekly review for lean bulking (Method B aware).
-
-Read-only by default. Only modifies config/profile.json when --apply-suggested
-is explicitly passed after user confirmation.
-"""
+"""Review observed trends. Only --apply-suggested writes a confirmed recommendation."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import sys
+import math
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import Any
+from statistics import fmean, linear_regression
 
 from common import (
-    BODY_METRICS_PATH,
-    MEALS_DIR,
-    SUPPLEMENTS_PATH,
-    WORKOUTS_PATH,
-    compute_baseline_targets,
-    load_profile,
-    now_beijing,
-    read_csv_rows,
-    save_profile,
-    today_beijing_str,
+    BODY_METRICS_PATH, MEALS_DIR, SUPPLEMENTS_PATH, WORKOUTS_PATH,
+    compute_baseline_targets, compute_macro_targets, get_effective_targets_for_date,
+    load_profile, now_beijing, read_csv_rows, round_half_up, save_profile,
+    target_mode, today_beijing_str, workout_adjustment,
 )
 
+NUTRIENTS = ("calories_kcal", "protein_g", "fat_g", "carbs_g", "fiber_g")
 
-def _f(v: Any) -> float | None:
-    if v in (None, ""):
-        return None
+
+def optional_number(value):
     try:
-        return float(v)
-    except ValueError:
+        result = float(value)
+    except (TypeError, ValueError):
         return None
+    return result if math.isfinite(result) else None
 
 
-def load_all_daily_meals() -> dict[str, dict[str, float]]:
-    daily: dict[str, dict[str, float]] = defaultdict(
-        lambda: {"calories_kcal": 0.0, "protein_g": 0.0, "fat_g": 0.0, "carbs_g": 0.0}
-    )
-    if not MEALS_DIR.exists():
-        return {}
-    for p in sorted(MEALS_DIR.glob("*.csv")):
-        for r in read_csv_rows(p):
-            d = r.get("date", "").strip()
-            if not d:
-                continue
-            daily[d]["calories_kcal"] += _f(r.get("calories_kcal")) or 0.0
-            daily[d]["protein_g"] += _f(r.get("protein_g")) or 0.0
-            daily[d]["fat_g"] += _f(r.get("fat_g")) or 0.0
-            daily[d]["carbs_g"] += _f(r.get("carbs_g")) or 0.0
-    return {
-        k: {mk: round(mv, 1) for mk, mv in v.items()}
-        for k, v in sorted(daily.items())
+def window_avg(records, end_day: date, days: int):
+    start = end_day - timedelta(days=days - 1)
+    values = [v for d, v in records if start <= d <= end_day]
+    return (round(fmean(values), 2) if values else None), len(values)
+
+
+def weight_trend(weights, ref_day):
+    # Split the actual observation span so 14 days of records can qualify immediately.
+    start = ref_day - timedelta(days=20)
+    points = [(d, kg) for d, kg in weights if start <= d <= ref_day]
+    span = (points[-1][0] - points[0][0]).days + 1 if points else 0
+    first_count = sum((d - points[0][0]).days < span / 2 for d, _ in points)
+    trend = {
+        "span_days": span, "window_records": len(points),
+        "first_half_records": first_count, "second_half_records": len(points) - first_count,
+        "weekly_change_kg": None, "weekly_change_pct": None,
     }
+    if span >= 14 and min(first_count, len(points) - first_count) >= 3:
+        offsets = [(d - points[0][0]).days for d, _ in points]
+        slope, baseline = linear_regression(offsets, [kg for _, kg in points])
+        trend["weekly_change_kg"] = round(slope * 7, 6)
+        trend["weekly_change_pct"] = round(slope * 700 / baseline, 6)
+    return trend
 
 
-def window_avg(records: list[tuple[date, float]], end_day: date, days: int) -> tuple[float | None, int]:
-    start_day = end_day - timedelta(days=days - 1)
-    vals = [v for d, v in records if start_day <= d <= end_day]
-    if not vals:
-        return None, 0
-    return round(sum(vals) / len(vals), 2), len(vals)
+def diet_window(end_day: date, profile: dict, workouts: dict) -> dict:
+    start = (end_day - timedelta(days=6)).isoformat()
+    end = end_day.isoformat()
+    meals = defaultdict(list)
+    for path in sorted(MEALS_DIR.glob("*.csv")):
+        if not start[:7] <= path.stem <= end[:7]:
+            continue
+        for row in read_csv_rows(path):
+            day = row.get("date", "")
+            if start <= day <= end and (optional_number(row.get("calories_kcal")) or 0) > 0:
+                meals[day].append(row)
+
+    complete = []
+    excluded = []
+    paired = []
+    for day, rows in sorted(meals.items()):
+        totals = {k: sum(optional_number(r.get(k)) or 0 for r in rows) for k in NUTRIENTS}
+        info = get_effective_targets_for_date(day, profile, workouts=workouts.get(day, []),
+                                              consumed_fiber_g=totals["fiber_g"])
+        target = (info["effective_targets"] or {}).get("calories_kcal")
+        types = {r["meal_type"] for r in rows if r.get("meal_type")}
+        if len(types) < 2 and not (len(rows) >= 3 and target and totals["calories_kcal"] >= target / 2):
+            excluded.append(day)
+            continue
+        complete.append(totals)
+        if target:
+            paired.append((totals["calories_kcal"], target, info["workout_adjustment"]["estimated_burn_kcal"]))
+
+    report = {
+        "start_date": start, "end_date": end,
+        "logged_days": len(meals), "complete_logged_days": len(complete),
+        "excluded_incomplete_days": len(excluded), "excluded_dates": excluded,
+        "comparable_days": len(paired),
+        "avg_effective_target_kcal": None, "avg_intake_kcal": None,
+        "avg_adherence_delta_kcal": None, "avg_training_burn_kcal": None,
+    }
+    if complete:
+        report.update({k: round(fmean(r[k] for r in complete), 1) for k in NUTRIENTS})
+    if paired:
+        report.update(
+            avg_intake_kcal=round(fmean(x[0] for x in paired), 1),
+            avg_effective_target_kcal=round(fmean(x[1] for x in paired), 1),
+            avg_adherence_delta_kcal=round(fmean(x[0] - x[1] for x in paired), 1),
+            avg_training_burn_kcal=round(fmean(x[2] for x in paired), 2),
+        )
+    return report
 
 
-def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
+def classify_gain(pct: float, goal: dict) -> str:
+    low = float(goal.get("weekly_gain_pct_min", 0.2))
+    high = float(goal.get("weekly_gain_pct_max", 0.35))
+    buffer = float(goal.get("gain_tolerance_pct", 0.10))
+    if pct < round(low - buffer, 6):
+        return "too_slow"
+    if pct < low:
+        return "slightly_slow"
+    if pct <= high:
+        return "on_track"
+    if pct <= round(high + 0.15, 6):
+        return "slightly_fast"
+    return "too_fast"
+
+
+def recommendation(status, reason, delta=0, suggested=None):
+    return {"status": status, "reason": reason, "delta_kcal": delta, "suggested_targets": suggested}
+
+
+def advise(profile, ref_day, weights, trend, diet, first_creatine):
+    goal = profile["goal"]
+    targets = profile.get("targets", {})
+    if goal.get("phase", "bulk").lower() != "bulk":
+        return recommendation("manual_review_required", "当前阶段请人工评估体重趋势及摄入目标。")
+    if not weights:
+        return recommendation("insufficient_data", "复盘日期前尚无有效体重记录。")
+    if not targets.get("initialized"):
+        measured, weight = weights[-1]
+        proposed = compute_baseline_targets(profile, weight, trend["latest_record_body_fat_pct"], measured.isoformat())
+        return recommendation("needs_baseline_init", "建议按最新一次称重初始化基底。", suggested=proposed)
+
+    last = targets.get("last_review_applied_ref_date") or profile.get("last_review_applied_ref_date")
+    if last:
+        applied = date.fromisoformat(last)
+        fresh = [d for d, _ in weights if d > applied]
+        if (ref_day - applied).days < 7 or len(fresh) < 3:
+            return recommendation("already_applied_recently", "距上次应用复盘不足 7 天或新增称重不足 3 次，暂不重复调参。")
+    pct = trend["weekly_change_pct"]
+    if pct is None:
+        return recommendation("collecting_baseline_14d", "最近 21 天内需覆盖至少 14 天，前后半段各至少 3 次有效称重。")
+
+    status = classify_gain(pct, goal)
+    prefix = f"体重趋势 {pct:+.2f}%/周，"
+    delta = 0
+    if status in ("too_fast", "too_slow"):
+        if status == "too_fast" and first_creatine and (ref_day - first_creatine).days <= 21:
+            return recommendation("creatine_water_retention_watch", prefix + "首次肌酸记录距今不超过 21 天，可能受储水影响，继续观察。")
+        if diet["comparable_days"] < 4:
+            return recommendation("insufficient_diet_logs", prefix + "请先连续完整记录饮食，至少需要 4 个可与当前目标比较的完整日。")
+        gap = diet["avg_adherence_delta_kcal"]
+        if status == "too_slow" and gap <= -150:
+            return recommendation("under_eating_target", prefix + f"日均低于目标 {-gap:.1f} kcal，先把当前目标吃够。")
+        if status == "too_fast" and gap >= 150:
+            return recommendation("over_eating_target", prefix + f"日均超出目标 {gap:.1f} kcal，先按当前目标执行。")
+        delta = 150 if status == "too_slow" else -150
+        label = "基底热量" if target_mode(profile) == "method_b_dynamic" else "日热量"
+        reason = f"建议{'上调' if delta > 0 else '下调'}{label} 150 kcal。"
+    else:
+        reason = {
+            "slightly_slow": "略低于目标下限，继续观察。",
+            "on_track": "处于增肌理想区间，维持当前热量。",
+            "slightly_fast": "略高于目标上限，继续观察。",
+        }[status]
+
+    weight = trend["current_7d_avg_weight_kg"] or weights[-1][1]
+    kcal = int(targets["calories_kcal"]) + delta
+    macros = compute_macro_targets(kcal, weight, goal)
+    if not delta:
+        if all(abs(macros[k] - targets[k]) < 3 for k in ("protein_g", "fat_g")):
+            return recommendation(status, prefix + reason)
+        status = "macro_reanchor_suggested"
+        reason += "建议保持热量，按近期体重更新宏量分配。"
+    proposed = dict(targets, **macros, calories_kcal=kcal, baseline_weight_kg=round(weight, 2),
+                    baseline_date=ref_day.isoformat(), updated_at=today_beijing_str(),
+                    note=f"周复盘按近期 {weight:.2f} kg 分配宏量，{reason}")
+    return recommendation(status, prefix + reason, delta, proposed)
+
+
+def analyze(ref_date_str: str | None = None, include_today: bool = False) -> dict:
     profile = load_profile()
     goal = profile["goal"]
     targets = profile.get("targets", {})
-    target_mode = targets.get("mode") or goal.get("target_mode", "method_b_dynamic")
-
-    body_rows = read_csv_rows(BODY_METRICS_PATH)
-    weights: list[tuple[date, float]] = []
-    fats: list[tuple[date, float]] = []
-    for r in body_rows:
-        d_str = r.get("date", "").strip()
-        if not d_str:
+    today = date.fromisoformat(today_beijing_str())
+    cutoff = date.fromisoformat(ref_date_str) if ref_date_str else today
+    body = {}
+    for row in read_csv_rows(BODY_METRICS_PATH):
+        if not row.get("date") or row["date"] > cutoff.isoformat():
             continue
-        d = date.fromisoformat(d_str)
-        w = _f(r.get("weight_kg"))
-        bf = _f(r.get("body_fat_pct"))
-        if w is not None:
-            weights.append((d, w))
-        if bf is not None:
-            fats.append((d, bf))
-    weights.sort(key=lambda x: x[0])
-    fats.sort(key=lambda x: x[0])
-
-    ref_day = date.fromisoformat(ref_date_str) if ref_date_str else (
-        weights[-1][0] if weights else now_beijing().date()
-    )
-
-    latest_weight_date = weights[-1][0].isoformat() if weights else None
-    latest_weight = weights[-1][1] if weights else None
-    latest_bf = fats[-1][1] if fats else None
-    weight_span_days = (weights[-1][0] - weights[0][0]).days + 1 if len(weights) >= 2 else len(weights)
-
-    # 7-day rolling average weight: current 7d vs previous 7d
-    curr_w7, curr_w7_n = window_avg(weights, ref_day, 7)
-    prev_w7, prev_w7_n = window_avg(weights, ref_day - timedelta(days=7), 7)
-
-    # 14-day body fat trend: current 14d vs previous 14d
-    curr_bf14, curr_bf14_n = window_avg(fats, ref_day, 14)
-    prev_bf14, prev_bf14_n = window_avg(fats, ref_day - timedelta(days=14), 14)
-
-    # Recent 7-day average diet intake
-    daily_meals = load_all_daily_meals()
-    start_7d = ref_day - timedelta(days=6)
-    recent_meals = [
-        v for d_str, v in daily_meals.items()
-        if start_7d <= date.fromisoformat(d_str) <= ref_day and v["calories_kcal"] > 0
-    ]
-    avg_intake_7d = None
-    if recent_meals:
-        n = len(recent_meals)
-        avg_intake_7d = {
-            "logged_days": n,
-            "calories_kcal": round(sum(x["calories_kcal"] for x in recent_meals) / n, 1),
-            "protein_g": round(sum(x["protein_g"] for x in recent_meals) / n, 1),
-            "fat_g": round(sum(x["fat_g"] for x in recent_meals) / n, 1),
-            "carbs_g": round(sum(x["carbs_g"] for x in recent_meals) / n, 1),
-        }
-
-    # Recent 7-day workouts summary
-    workout_rows = read_csv_rows(WORKOUTS_PATH)
-    recent_workouts = [
-        r for r in workout_rows
-        if r.get("date") and start_7d <= date.fromisoformat(r["date"].strip()) <= ref_day
-    ]
-    workout_dates = sorted({r["date"].strip() for r in recent_workouts})
+        weight = optional_number(row.get("weight_kg"))
+        if weight is None or not 30 <= weight <= 250:
+            continue
+        bf = optional_number(row.get("body_fat_pct"))
+        body[date.fromisoformat(row["date"])] = (weight, bf if bf and 3 <= bf <= 60 else None)
+    weights = [(d, body[d][0]) for d in sorted(body)]
+    fats = [(d, body[d][1]) for d, _ in weights if body[d][1] is not None]
+    latest = weights[-1][0] if weights else None
+    ref_day = cutoff if ref_date_str or not latest else latest
+    end_day = min(ref_day, today if include_today else today - timedelta(days=1))
+    first_day = (end_day - timedelta(days=6)).isoformat()
+    workouts = defaultdict(list)
+    for row in read_csv_rows(WORKOUTS_PATH):
+        if first_day <= row.get("date", "") <= end_day.isoformat():
+            workouts[row["date"]].append(row)
+    sessions = [workout_adjustment(rows, profile) for rows in workouts.values()]
     workouts_7d = {
-        "session_count": len(recent_workouts),
-        "training_days": len(workout_dates),
-        "total_sets": sum(int(round(_f(r.get("total_sets")) or 0)) for r in recent_workouts),
-        "total_estimated_burn_kcal": sum(int(round(_f(r.get("estimated_burn_kcal")) or 0)) for r in recent_workouts),
-        "total_bonus_kcal": sum(int(round(_f(r.get("calorie_bonus_kcal")) or 0)) for r in recent_workouts),
+        "session_count": sum(x["workout_count"] for x in sessions), "training_days": len(sessions),
+        "total_sets": sum(x["total_sets"] for x in sessions),
+        "total_estimated_burn_kcal": sum(x["estimated_burn_kcal"] for x in sessions),
+        "total_bonus_kcal": sum(x["total_bonus_kcal"] for x in sessions),
     }
+    diet = diet_window(end_day, profile, workouts)
+    supplements = {
+        date.fromisoformat(r["date"]): optional_number(r.get("creatine_g")) or 0
+        for r in read_csv_rows(SUPPLEMENTS_PATH) if r.get("date") and r["date"] <= ref_day.isoformat()
+    }
+    first_creatine = min((d for d, dose in supplements.items() if dose > 0), default=None)
+    creatine_days = sum(1 for d, dose in supplements.items() if (ref_day - d).days < 7
+                        and dose >= float(goal.get("creatine_daily_target_g", 5)))
 
-    # Creatine adherence in last 7 days
-    sup_rows = read_csv_rows(SUPPLEMENTS_PATH)
-    creatine_target = float(goal.get("creatine_daily_target_g", 5))
-    creatine_days = sum(
-        1 for r in sup_rows
-        if r.get("date")
-        and start_7d <= date.fromisoformat(r["date"]) <= ref_day
-        and (_f(r.get("creatine_g")) or 0.0) >= creatine_target
+    trend = weight_trend(weights, ref_day)
+    curr_bf, n_current = window_avg(fats, ref_day, 14)
+    prev_bf, n_previous = window_avg(fats, ref_day - timedelta(days=14), 14)
+    bf_change = round(curr_bf - prev_bf, 2) if min(n_current, n_previous) >= 2 else None
+    observed = observed_rest = None
+    if trend["weekly_change_kg"] is not None and diet["comparable_days"] >= 4:
+        estimate = diet["avg_intake_kcal"] - trend["weekly_change_kg"] * 7700 / 7
+        observed = round_half_up(estimate)
+        if target_mode(profile) == "method_b_dynamic":
+            observed_rest = round_half_up(estimate - diet["avg_training_burn_kcal"])
+    trend.update(
+        total_records=len(weights), latest_date=latest.isoformat() if latest else None,
+        latest_weight_kg=body[latest][0] if latest else None,
+        latest_record_body_fat_pct=body[latest][1] if latest else None,
+        latest_body_fat_pct=fats[-1][1] if fats else None,
+        latest_body_fat_date=fats[-1][0].isoformat() if fats else None,
+        current_7d_avg_weight_kg=window_avg(weights, ref_day, 7)[0],
+        previous_7d_avg_weight_kg=window_avg(weights, ref_day - timedelta(days=7), 7)[0],
+        current_14d_avg_body_fat_pct=curr_bf, previous_14d_avg_body_fat_pct=prev_bf,
+        body_fat_14d_change_pct_pt=bf_change,
+        estimated_rest_tdee_kcal=targets.get("estimated_rest_tdee_kcal"),
+        estimated_observed_avg_tdee_kcal=observed,
+        estimated_observed_rest_tdee_kcal=observed_rest,
+        tdee_confidence_note="低置信度观察估计，按完整日摄入与体重回归趋势以 7700 kcal/kg 换算，受水分和漏记影响。休息日仅扣同期训练消耗。",
     )
-
-    # Baseline proposal (from latest weigh-in)
-    baseline_proposal = None
-    if latest_weight is not None:
-        baseline_proposal = compute_baseline_targets(
-            profile, latest_weight, latest_bf, baseline_date=latest_weight_date
-        )
-
-    # Weekly adjustment diagnosis
-    phase = goal.get("phase", "bulk").lower()
-    min_gain = float(goal.get("weekly_gain_pct_min", 0.2))
-    max_gain = float(goal.get("weekly_gain_pct_max", 0.35))
-
-    weekly_change_kg = None
-    weekly_change_pct = None
-    bf_change_pct_pt = None
-    estimated_real_tdee = None
-    recommendation: dict[str, Any] = {
-        "status": "insufficient_data",
-        "delta_kcal": 0,
-        "suggested_targets": None,
-        "reason": "",
-    }
-
-    if latest_weight is None:
-        recommendation["reason"] = "尚无体脂秤数据，请先通过康乐达日记同步至少一次体重/体脂率。"
-    elif not targets.get("initialized"):
-        recommendation["status"] = "needs_baseline_init"
-        recommendation["suggested_targets"] = baseline_proposal
-        recommendation["reason"] = "已有体脂秤数据，可按 Katch-McArdle + 方法B 初始化干净增肌休息日基底目标。"
-    elif weight_span_days < 14 or curr_w7 is None or prev_w7 is None or curr_w7_n < 3 or prev_w7_n < 3:
-        recommendation["status"] = "collecting_baseline_14d"
-        recommendation["reason"] = (
-            f"当前有效体重跨度 {weight_span_days} 天（近7天 {curr_w7_n} 条、前7天 {prev_w7_n} 条），"
-            "未满 14 天趋势门槛，继续保持当前基底目标，不因单次体脂秤波动频繁调参。"
-        )
-    else:
-        weekly_change_kg = round(curr_w7 - prev_w7, 2)
-        weekly_change_pct = round((weekly_change_kg / prev_w7) * 100.0, 2)
-        if curr_bf14 is not None and prev_bf14 is not None and curr_bf14_n >= 2 and prev_bf14_n >= 2:
-            bf_change_pct_pt = round(curr_bf14 - prev_bf14, 2)
-        if avg_intake_7d and avg_intake_7d["logged_days"] >= 4:
-            # ~7700 kcal per kg body mass change -> daily energy balance = weekly_change_kg * 7700 / 7 = * 1100
-            estimated_real_tdee = int(round(avg_intake_7d["calories_kcal"] - weekly_change_kg * 1100.0))
-
-        cur_kcal = int(targets["calories_kcal"])
-        cur_p = int(targets["protein_g"])
-
-        # Re-anchor protein/fat gently to current 7d weight
-        new_p = max(cur_p, round(curr_w7 * float(goal.get("protein_g_per_kg", 1.8))))
-        new_f = round(curr_w7 * float(goal.get("min_fat_g_per_kg", 0.8)))
-
-        base_label = "休息日基底热量（同步带动训练日）" if target_mode == "method_b_dynamic" else "日热量"
-
-        if phase == "bulk":
-            if weekly_change_pct < 0.1:
-                delta = 150
-                status = "too_slow"
-                reason = (
-                    f"7日均重周变化 {weekly_change_kg:+.2f}kg ({weekly_change_pct:+.2f}%)，"
-                    f"低于增肌下限 (+{min_gain}%)；建议{base_label} +{delta} kcal（优先补碳水）。"
-                )
-            elif weekly_change_pct > 0.5 or (weekly_change_pct > max_gain and (bf_change_pct_pt or 0.0) >= 0.4):
-                delta = -150
-                status = "too_fast"
-                bf_note = f"，且14日体脂趋势 {bf_change_pct_pt:+.2f}%" if bf_change_pct_pt is not None else ""
-                reason = (
-                    f"7日均重周变化 {weekly_change_kg:+.2f}kg ({weekly_change_pct:+.2f}%) 偏快{bf_note}，"
-                    f"为防止脏增肌建议{base_label} {delta} kcal（优先控中餐油脂）。"
-                )
-            else:
-                delta = 0
-                status = "on_track"
-                reason = (
-                    f"7日均重周变化 {weekly_change_kg:+.2f}kg ({weekly_change_pct:+.2f}%)，"
-                    f"处于干净增肌理想区间 (+{min_gain}% ~ +{max_gain}%)，建议维持当前目标。"
-                )
-        else:
-            delta = 0
-            status = "on_track"
-            reason = f"7日均重周变化 {weekly_change_kg:+.2f}kg ({weekly_change_pct:+.2f}%)，请结合当前阶段评估。"
-
-        new_kcal = round((cur_kcal + delta) / 10.0) * 10
-        new_c = round(max(0.0, new_kcal - new_p * 4.0 - new_f * 9.0) / 4.0)
-        suggested = dict(targets)
-        suggested.update(
-            {
-                "mode": target_mode,
-                "calories_kcal": int(new_kcal),
-                "protein_g": int(new_p),
-                "fat_g": int(new_f),
-                "carbs_g": int(new_c),
-                "estimated_tdee_kcal": estimated_real_tdee or targets.get("estimated_tdee_kcal"),
-                "baseline_weight_kg": round(curr_w7, 2),
-                "baseline_body_fat_pct": round(curr_bf14, 2) if curr_bf14 is not None else targets.get("baseline_body_fat_pct"),
-                "baseline_date": ref_day.isoformat(),
-                "updated_at": today_beijing_str(),
-                "note": f"周复盘微调 ({delta:+d} kcal): {status}",
-            }
-        )
-        recommendation = {
-            "status": status,
-            "delta_kcal": delta,
-            "suggested_targets": suggested if delta != 0 else None,
-            "reason": reason,
-        }
-
     return {
-        "ok": True,
-        "ref_date": ref_day.isoformat(),
-        "phase": phase,
-        "target_mode": target_mode,
-        "current_targets": targets,
-        "body_trend": {
-            "total_records": len(weights),
-            "span_days": weight_span_days,
-            "latest_date": latest_weight_date,
-            "latest_weight_kg": latest_weight,
-            "latest_body_fat_pct": latest_bf,
-            "current_7d_avg_weight_kg": curr_w7,
-            "previous_7d_avg_weight_kg": prev_w7,
-            "weekly_change_kg": weekly_change_kg,
-            "weekly_change_pct": weekly_change_pct,
-            "current_14d_avg_body_fat_pct": curr_bf14,
-            "previous_14d_avg_body_fat_pct": prev_bf14,
-            "body_fat_14d_change_pct_pt": bf_change_pct_pt,
-            "estimated_real_tdee_kcal": estimated_real_tdee,
-        },
-        "diet_7d_avg": avg_intake_7d,
-        "workouts_7d": workouts_7d,
-        "creatine_7d_done_days": creatine_days,
-        "recommendation": recommendation,
+        "ok": True, "ref_date": ref_day.isoformat(), "phase": goal.get("phase", "bulk"),
+        "target_mode": target_mode(profile), "current_targets": targets, "body_trend": trend,
+        "diet_7d_avg": diet, "workouts_7d": workouts_7d, "creatine_7d_done_days": creatine_days,
+        "first_creatine_date": first_creatine.isoformat() if first_creatine else None,
+        "recommendation": advise(profile, ref_day, weights, trend, diet, first_creatine),
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="增肌基准计算与 7 日体重/体脂趋势周复盘")
-    parser.add_argument("--ref-date", default="", help="复盘基准日期 YYYY-MM-DD（默认最新体重日或今天）")
-    parser.add_argument(
-        "--apply-suggested",
-        action="store_true",
-        help="将本次脚本计算出的建议目标写入 config/profile.json（须经用户确认后执行）",
-    )
+    parser = argparse.ArgumentParser(description="按近 21 日体重趋势与完整饮食日复盘")
+    parser.add_argument("--ref-date", help="复盘基准日 YYYY-MM-DD，默认最近一次称重日")
+    parser.add_argument("--include-today", action="store_true", help="饮食执行度统计包含北京当天")
+    parser.add_argument("--apply-suggested", action="store_true", help="经用户确认后应用本次建议")
     args = parser.parse_args()
-
-    report = analyze(args.ref_date.strip() or None)
+    report = analyze(args.ref_date, args.include_today)
     if args.apply_suggested:
-        suggested = report["recommendation"].get("suggested_targets")
-        if not suggested:
-            report["applied"] = False
-            report["apply_message"] = "当前无待应用的目标变更。"
-        else:
+        suggested = report["recommendation"]["suggested_targets"]
+        report["applied"] = False
+        report["apply_message"] = "当前无待应用的目标变更。"
+        if suggested:
             profile = load_profile()
-            profile["targets"] = suggested
+            if profile.get("targets", {}) != report["current_targets"]:
+                raise ValueError("目标已更新，请重新复盘")
+            profile["targets"] = dict(suggested, last_review_applied_ref_date=report["ref_date"],
+                                      last_review_applied_at=now_beijing().isoformat(timespec="seconds"))
             save_profile(profile)
             report["applied"] = True
-            report["apply_message"] = "已按用户确认更新 config/profile.json。"
-
+            report["apply_message"] = "已按用户确认更新目标。"
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
