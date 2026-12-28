@@ -1,6 +1,6 @@
 ---
 name: diet-logger
-description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌酸、识别康乐达体脂秤截图批量入库、计算每日营养缺口及基于体重/体脂趋势的增肌饮食指导。当用户发来餐食照片、营养成分表照片、康乐达截图、报餐文字、补剂打卡、修正记录或要求饮食复盘时使用。
+description: 三级权威查表、拍照拆解中餐、自动记录饮食/训练与肌酸、按方法B动态计算训练日与休息日碳水目标、识别康乐达体脂秤截图批量入库及基于体重/体脂趋势的增肌饮食指导。当用户发来餐食照片、营养成分表照片、康乐达截图、报餐文字、健身训练记录、补剂打卡、修正记录或要求饮食复盘时使用。
 ---
 
 # Diet Logger 饮食记录与增肌指导 Skill
@@ -10,6 +10,7 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食与肌�
 - 用户发来**餐食照片**或**文字描述**（例如“午饭吃这个，米饭吃了一半”）
 - 用户发来**营养成分表 / 配料表照片**（如蛋白粉、零食、饮料、便利店便当）
 - 用户发来**康乐达日记体重/体脂截图**（单次称重图或历史记录列表图）
+- 用户发来**健身训练记录**（动作、组数、强度）触发方法 B 动态碳水加成
 - 用户报备**蛋白粉、肌酸**等补剂
 - 用户事后**修正某顿记录**（如“刚才那顿米饭只吃了一半”）
 - 用户要求**今日汇总**或**周度趋势复盘与热量目标调整**
@@ -119,7 +120,33 @@ git push
 
 ---
 
-## 工作流 4：周复盘与目标校准（仅在用户确认后才改目标）
+## 工作流 4：收到健身训练记录（方法 B 动态碳水加成）
+
+当前项目采用**方法 B（底层休息日基底 + 单次训练动态加碳水）**：
+- **休息日基底**：$\text{BMR} \times 1.40 + 200\text{ kcal}$（蛋白 $1.8\text{ g/kg}$、脂肪 $0.8\text{ g/kg}$ 恒定）。
+- **力量训练消耗公式**：$\text{消耗} = \text{组数} \times 12.5 \times (\text{体重}/70) \times \text{肌群系数} \times \text{强度系数}$（四舍五入到 10 kcal）。
+  - 肌群系数：`legs/lower/full_body = 1.20`，`push/pull/upper = 1.00`，`arms_shoulders = 0.75`，`core = 0.70`。
+  - 强度系数：`light (RPE ≤ 6.5) = 0.85`，`moderate (RPE 7–8) = 1.00`，`hard (RPE ≥ 8.5) = 1.20`。
+  - 增肌期每日首次力量训练额外叠加 `+100 kcal` 合成盈余，全部转为当日碳水增量。
+- **有氧训练**：按净 METs（`light=3.0 / moderate=6.0 / hard=8.5`）× 体重 × 时长(h) 补齐消耗（不额外加合成盈余）。
+
+记录训练并获取更新后的当日动态目标与缺口：
+
+```bash
+python .agents/skills/diet-logger/scripts/log_workout.py \
+  --type pull \
+  --intensity light \
+  --muscles "背部/二头/肩后束" \
+  --exercises "下拉A 3x12, 下拉B 3x12, 上背 3x10, 下背 3x10, 二头弯举 3x8, 面拉 3x12" \
+  --sets 18 --rpe 6.5 \
+  --note "拉类训练，程度偏弱"
+```
+
+随后 `git add data/workouts.csv && git commit -m "log(workout): YYYY-MM-DD <type>" && git push`，并向用户展示本次训练消耗、动态碳水加成及更新后的今日剩余缺口。
+
+---
+
+## 工作流 5：周复盘与目标校准（仅在用户确认后才改目标）
 
 运行趋势诊断脚本（默认**只读不修改** `config/profile.json`）：
 
@@ -130,5 +157,9 @@ python .agents/skills/diet-logger/scripts/weekly_review.py
 - **严禁自动修改目标**！只有当用户明确回复同意调整后，才执行：
   ```bash
   python .agents/skills/diet-logger/scripts/weekly_review.py --apply-suggested
+  ```
+  或当用户明确要求按最新单次体态重算方法 B 基底时执行：
+  ```bash
+  python .agents/skills/diet-logger/scripts/sync_body_metrics.py --recalc-baseline
   ```
   随后 `git add config/profile.json && git commit && git push`。

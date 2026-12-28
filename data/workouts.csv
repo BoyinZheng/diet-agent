@@ -1,2 +1,2 @@
-date,time,workout_type,target_muscles,exercises,total_sets,estimated_rpe,note
-2026-12-28,17:30,pull,背部/二头/肩后束,"下拉动作A 3x12, 下拉动作B 3x12, 上背 3x10, 下背 3x10, 二头弯举 3x8, 面拉(肩后束) 3x12",18,6.5,拉类训练日，程度偏弱但容量充实(18组)，练前吃两根大香蕉供能并打卡肌酸
+date,time,workout_type,intensity,target_muscles,exercises,total_sets,duration_min,estimated_rpe,estimated_burn_kcal,calorie_bonus_kcal,note
+2026-12-28,17:30,pull,light,背部/二头/肩后束,"下拉动作A 3x12, 下拉动作B 3x12, 上背 3x10, 下背 3x10, 二头弯举 3x8, 面拉(肩后束) 3x12",18,50,6.5,190,290,拉类训练日，程度偏弱但容量充实(18组)，练前吃两根大香蕉供能并打卡肌酸

@@ -1,4 +1,4 @@
-"""Baseline target calculator & 7-day rolling trend weekly review for lean bulking.
+"""Baseline target calculator & 7-day rolling trend weekly review for lean bulking (Method B aware).
 
 Read-only by default. Only modifies config/profile.json when --apply-suggested
 is explicitly passed after user confirmation.
@@ -17,6 +17,7 @@ from common import (
     BODY_METRICS_PATH,
     MEALS_DIR,
     SUPPLEMENTS_PATH,
+    WORKOUTS_PATH,
     compute_baseline_targets,
     load_profile,
     now_beijing,
@@ -68,6 +69,7 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
     profile = load_profile()
     goal = profile["goal"]
     targets = profile.get("targets", {})
+    target_mode = targets.get("mode") or goal.get("target_mode", "method_b_dynamic")
 
     body_rows = read_csv_rows(BODY_METRICS_PATH)
     weights: list[tuple[date, float]] = []
@@ -90,6 +92,7 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
         weights[-1][0] if weights else now_beijing().date()
     )
 
+    latest_weight_date = weights[-1][0].isoformat() if weights else None
     latest_weight = weights[-1][1] if weights else None
     latest_bf = fats[-1][1] if fats else None
     weight_span_days = (weights[-1][0] - weights[0][0]).days + 1 if len(weights) >= 2 else len(weights)
@@ -120,6 +123,21 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
             "carbs_g": round(sum(x["carbs_g"] for x in recent_meals) / n, 1),
         }
 
+    # Recent 7-day workouts summary
+    workout_rows = read_csv_rows(WORKOUTS_PATH)
+    recent_workouts = [
+        r for r in workout_rows
+        if r.get("date") and start_7d <= date.fromisoformat(r["date"].strip()) <= ref_day
+    ]
+    workout_dates = sorted({r["date"].strip() for r in recent_workouts})
+    workouts_7d = {
+        "session_count": len(recent_workouts),
+        "training_days": len(workout_dates),
+        "total_sets": sum(int(round(_f(r.get("total_sets")) or 0)) for r in recent_workouts),
+        "total_estimated_burn_kcal": sum(int(round(_f(r.get("estimated_burn_kcal")) or 0)) for r in recent_workouts),
+        "total_bonus_kcal": sum(int(round(_f(r.get("calorie_bonus_kcal")) or 0)) for r in recent_workouts),
+    }
+
     # Creatine adherence in last 7 days
     sup_rows = read_csv_rows(SUPPLEMENTS_PATH)
     creatine_target = float(goal.get("creatine_daily_target_g", 5))
@@ -130,10 +148,12 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
         and (_f(r.get("creatine_g")) or 0.0) >= creatine_target
     )
 
-    # Baseline proposal (if not yet initialized and weight exists)
+    # Baseline proposal (from latest weigh-in)
     baseline_proposal = None
     if latest_weight is not None:
-        baseline_proposal = compute_baseline_targets(profile, latest_weight, latest_bf)
+        baseline_proposal = compute_baseline_targets(
+            profile, latest_weight, latest_bf, baseline_date=latest_weight_date
+        )
 
     # Weekly adjustment diagnosis
     phase = goal.get("phase", "bulk").lower()
@@ -156,12 +176,12 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
     elif not targets.get("initialized"):
         recommendation["status"] = "needs_baseline_init"
         recommendation["suggested_targets"] = baseline_proposal
-        recommendation["reason"] = "已有体脂秤数据，可按 Katch-McArdle 公式初始化干净增肌基准目标。"
+        recommendation["reason"] = "已有体脂秤数据，可按 Katch-McArdle + 方法B 初始化干净增肌休息日基底目标。"
     elif weight_span_days < 14 or curr_w7 is None or prev_w7 is None or curr_w7_n < 3 or prev_w7_n < 3:
         recommendation["status"] = "collecting_baseline_14d"
         recommendation["reason"] = (
             f"当前有效体重跨度 {weight_span_days} 天（近7天 {curr_w7_n} 条、前7天 {prev_w7_n} 条），"
-            "未满 14 天趋势门槛，继续保持当前热量目标，不因短期波动调参。"
+            "未满 14 天趋势门槛，继续保持当前基底目标，不因单次体脂秤波动频繁调参。"
         )
     else:
         weekly_change_kg = round(curr_w7 - prev_w7, 2)
@@ -174,11 +194,12 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
 
         cur_kcal = int(targets["calories_kcal"])
         cur_p = int(targets["protein_g"])
-        cur_f = int(targets["fat_g"])
 
         # Re-anchor protein/fat gently to current 7d weight
         new_p = max(cur_p, round(curr_w7 * float(goal.get("protein_g_per_kg", 1.8))))
         new_f = round(curr_w7 * float(goal.get("min_fat_g_per_kg", 0.8)))
+
+        base_label = "休息日基底热量（同步带动训练日）" if target_mode == "method_b_dynamic" else "日热量"
 
         if phase == "bulk":
             if weekly_change_pct < 0.1:
@@ -186,7 +207,7 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
                 status = "too_slow"
                 reason = (
                     f"7日均重周变化 {weekly_change_kg:+.2f}kg ({weekly_change_pct:+.2f}%)，"
-                    f"低于增肌下限 (+{min_gain}%)；建议日热量 +{delta} kcal（优先补碳水）。"
+                    f"低于增肌下限 (+{min_gain}%)；建议{base_label} +{delta} kcal（优先补碳水）。"
                 )
             elif weekly_change_pct > 0.5 or (weekly_change_pct > max_gain and (bf_change_pct_pt or 0.0) >= 0.4):
                 delta = -150
@@ -194,14 +215,14 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
                 bf_note = f"，且14日体脂趋势 {bf_change_pct_pt:+.2f}%" if bf_change_pct_pt is not None else ""
                 reason = (
                     f"7日均重周变化 {weekly_change_kg:+.2f}kg ({weekly_change_pct:+.2f}%) 偏快{bf_note}，"
-                    f"为防止脏增肌建议日热量 {delta} kcal（优先控中餐油脂）。"
+                    f"为防止脏增肌建议{base_label} {delta} kcal（优先控中餐油脂）。"
                 )
             else:
                 delta = 0
                 status = "on_track"
                 reason = (
                     f"7日均重周变化 {weekly_change_kg:+.2f}kg ({weekly_change_pct:+.2f}%)，"
-                    f"处于干净增肌理想区间 (+{min_gain}% ~ +{max_gain}%)，建议维持当前热量目标。"
+                    f"处于干净增肌理想区间 (+{min_gain}% ~ +{max_gain}%)，建议维持当前目标。"
                 )
         else:
             delta = 0
@@ -213,11 +234,15 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
         suggested = dict(targets)
         suggested.update(
             {
+                "mode": target_mode,
                 "calories_kcal": int(new_kcal),
                 "protein_g": int(new_p),
                 "fat_g": int(new_f),
                 "carbs_g": int(new_c),
                 "estimated_tdee_kcal": estimated_real_tdee or targets.get("estimated_tdee_kcal"),
+                "baseline_weight_kg": round(curr_w7, 2),
+                "baseline_body_fat_pct": round(curr_bf14, 2) if curr_bf14 is not None else targets.get("baseline_body_fat_pct"),
+                "baseline_date": ref_day.isoformat(),
                 "updated_at": today_beijing_str(),
                 "note": f"周复盘微调 ({delta:+d} kcal): {status}",
             }
@@ -233,10 +258,12 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
         "ok": True,
         "ref_date": ref_day.isoformat(),
         "phase": phase,
+        "target_mode": target_mode,
         "current_targets": targets,
         "body_trend": {
             "total_records": len(weights),
             "span_days": weight_span_days,
+            "latest_date": latest_weight_date,
             "latest_weight_kg": latest_weight,
             "latest_body_fat_pct": latest_bf,
             "current_7d_avg_weight_kg": curr_w7,
@@ -249,6 +276,7 @@ def analyze(ref_date_str: str | None = None) -> dict[str, Any]:
             "estimated_real_tdee_kcal": estimated_real_tdee,
         },
         "diet_7d_avg": avg_intake_7d,
+        "workouts_7d": workouts_7d,
         "creatine_7d_done_days": creatine_days,
         "recommendation": recommendation,
     }

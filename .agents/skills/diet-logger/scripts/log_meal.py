@@ -11,6 +11,7 @@ from common import (
     MEAL_HEADERS,
     SUPPLEMENTS_HEADERS,
     SUPPLEMENTS_PATH,
+    get_effective_targets_for_date,
     load_profile,
     meal_file_for_date,
     now_beijing,
@@ -74,7 +75,6 @@ def get_day_summary(day: str) -> dict[str, Any]:
             break
 
     profile = load_profile()
-    targets = profile.get("targets", {})
     creatine_target = _f(profile.get("goal", {}).get("creatine_daily_target_g", 5))
 
     now_bj = now_beijing()
@@ -84,27 +84,35 @@ def get_day_summary(day: str) -> dict[str, Any]:
         and creatine_g < creatine_target
     )
 
+    eff_info = get_effective_targets_for_date(day, profile)
+    eff_targets = eff_info.get("effective_targets")
+
     progress = None
-    if targets.get("initialized") and targets.get("calories_kcal"):
+    if eff_info["initialized"] and eff_targets:
         progress = {
-            "target_calories_kcal": targets["calories_kcal"],
-            "remaining_calories_kcal": round(targets["calories_kcal"] - totals["calories_kcal"], 1),
-            "target_protein_g": targets["protein_g"],
-            "remaining_protein_g": round(targets["protein_g"] - totals["protein_g"], 1),
-            "target_fat_g": targets["fat_g"],
-            "remaining_fat_g": round(targets["fat_g"] - totals["fat_g"], 1),
-            "target_carbs_g": targets["carbs_g"],
-            "remaining_carbs_g": round(targets["carbs_g"] - totals["carbs_g"], 1),
+            "target_calories_kcal": eff_targets["calories_kcal"],
+            "remaining_calories_kcal": round(eff_targets["calories_kcal"] - totals["calories_kcal"], 1),
+            "target_protein_g": eff_targets["protein_g"],
+            "remaining_protein_g": round(eff_targets["protein_g"] - totals["protein_g"], 1),
+            "target_fat_g": eff_targets["fat_g"],
+            "remaining_fat_g": round(eff_targets["fat_g"] - totals["fat_g"], 1),
+            "target_carbs_g": eff_targets["carbs_g"],
+            "remaining_carbs_g": round(eff_targets["carbs_g"] - totals["carbs_g"], 1),
         }
 
     return {
         "date": day,
         "meal_file": str(mpath.relative_to(mpath.parents[2])).replace("\\", "/"),
+        "target_mode": eff_info["mode"],
+        "day_type": eff_info["day_type"],
+        "workouts": eff_info["workouts"],
+        "base_targets": eff_info["base_targets"],
+        "workout_adjustment": eff_info["workout_adjustment"],
         "entry_count": len(day_rows),
         "entries": day_rows,
         "daily_totals": totals,
         "target_progress": progress,
-        "targets_initialized": bool(targets.get("initialized")),
+        "targets_initialized": eff_info["initialized"],
         "creatine_logged_g": creatine_g,
         "creatine_target_g": creatine_target,
         "creatine_done": creatine_g >= creatine_target,

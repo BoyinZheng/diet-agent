@@ -88,13 +88,16 @@ def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_scre
     # Auto-initialize Katch-McArdle baseline once using the latest chronological record
     profile_initialized = False
     profile = load_profile()
-    if not profile.get("targets", {}).get("initialized", False) and sorted_rows:
+    if sorted_rows:
         latest = sorted_rows[-1]
         latest_w = float(latest["weight_kg"])
         latest_bf = float(latest["body_fat_pct"]) if latest.get("body_fat_pct") else None
-        profile["targets"] = compute_baseline_targets(profile, latest_w, latest_bf)
-        save_profile(profile)
-        profile_initialized = True
+        if not profile.get("targets", {}).get("initialized", False):
+            profile["targets"] = compute_baseline_targets(
+                profile, latest_w, latest_bf, baseline_date=latest["date"]
+            )
+            save_profile(profile)
+            profile_initialized = True
 
     return {
         "ok": True,
@@ -108,6 +111,28 @@ def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_scre
     }
 
 
+def recalc_baseline_from_latest() -> dict[str, Any]:
+    rows = read_csv_rows(BODY_METRICS_PATH)
+    valid = [r for r in rows if r.get("date") and r.get("weight_kg")]
+    if not valid:
+        raise ValueError("data/body_metrics.csv 中尚无有效体重记录")
+    valid.sort(key=lambda r: r["date"])
+    latest = valid[-1]
+    latest_w = float(latest["weight_kg"])
+    latest_bf = float(latest["body_fat_pct"]) if latest.get("body_fat_pct") else None
+    profile = load_profile()
+    profile["targets"] = compute_baseline_targets(
+        profile, latest_w, latest_bf, baseline_date=latest["date"]
+    )
+    save_profile(profile)
+    return {
+        "ok": True,
+        "action": "recalculated_baseline",
+        "latest_record": latest,
+        "targets": profile["targets"],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="写入单条或批量体重与体脂率到 data/body_metrics.csv")
     parser.add_argument("--records-json", default="", help="JSON 数组，每项含 date/weight_kg/body_fat_pct")
@@ -115,6 +140,11 @@ def main() -> None:
     parser.add_argument("--weight", default="", help="单条体重 (kg)")
     parser.add_argument("--body-fat", default="", help="单条体脂率（支持 16.5 或 0.165）")
     parser.add_argument("--source", default="tanita_screenshot", help="数据来源标识")
+    parser.add_argument(
+        "--recalc-baseline",
+        action="store_true",
+        help="按最新称重数据重算 config/profile.json 基线（须经用户明确确认后使用）",
+    )
     args = parser.parse_args()
 
     try:
@@ -123,6 +153,10 @@ def main() -> None:
             if not isinstance(items, list):
                 raise ValueError("--records-json 必须是 JSON 数组")
             result = sync_batch(items, default_source=args.source)
+            if args.recalc_baseline:
+                recalc = recalc_baseline_from_latest()
+                result["baseline_recalculated"] = True
+                result["targets"] = recalc["targets"]
         elif args.weight:
             result = sync_batch(
                 [
@@ -135,8 +169,14 @@ def main() -> None:
                 ],
                 default_source=args.source,
             )
+            if args.recalc_baseline:
+                recalc = recalc_baseline_from_latest()
+                result["baseline_recalculated"] = True
+                result["targets"] = recalc["targets"]
+        elif args.recalc_baseline:
+            result = recalc_baseline_from_latest()
         else:
-            raise ValueError("请提供 --records-json 或 --weight")
+            raise ValueError("请提供 --records-json、--weight 或 --recalc-baseline")
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)
