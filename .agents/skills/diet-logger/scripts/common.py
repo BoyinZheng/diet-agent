@@ -232,7 +232,7 @@ def round_to_10(val: float) -> int:
 
 
 def compute_macro_targets(target_kcal: int, weight_kg: float, goal: dict) -> dict[str, int]:
-    protein = round_half_up(weight_kg * float(goal.get("protein_g_per_kg", 1.8)))
+    protein = round_half_up(weight_kg * float(goal.get("protein_g_per_kg", 2.2)))
     fat = max(
         round_half_up(weight_kg * float(goal.get("min_fat_g_per_kg", 0.8))),
         round_half_up(target_kcal * float(goal.get("target_fat_pct", 0.25)) / 9),
@@ -242,7 +242,11 @@ def compute_macro_targets(target_kcal: int, weight_kg: float, goal: dict) -> dic
 
 
 def compute_fiber_target_g(kcal: int, goal: dict) -> int:
-    return round_half_up(kcal * float(goal.get("fiber_g_per_1000kcal", 10)) / 1000)
+    if goal.get("fiber_daily_target_g") is not None:
+        return round_half_up(float(goal["fiber_daily_target_g"]))
+    if goal.get("fiber_g_per_1000kcal") is not None:
+        return round_half_up(kcal * float(goal["fiber_g_per_1000kcal"]) / 1000)
+    return 25
 
 
 def target_mode(profile: dict) -> str:

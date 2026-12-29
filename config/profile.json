@@ -12,21 +12,21 @@
     "rest_day_surplus_kcal": 200,
     "training_extra_surplus_kcal": 100,
     "kcal_per_set_70kg": 12.5,
-    "protein_g_per_kg": 1.8,
+    "protein_g_per_kg": 2.2,
     "min_fat_g_per_kg": 0.8,
     "weekly_gain_pct_min": 0.2,
     "weekly_gain_pct_max": 0.35,
     "creatine_daily_target_g": 5,
     "target_fat_pct": 0.25,
-    "fiber_g_per_1000kcal": 10
+    "fiber_daily_target_g": 25
   },
   "targets": {
     "initialized": true,
     "mode": "method_b_dynamic",
     "calories_kcal": 2470,
-    "protein_g": 126,
+    "protein_g": 154,
     "fat_g": 69,
-    "carbs_g": 336,
+    "carbs_g": 308,
     "estimated_rest_tdee_kcal": 2269,
     "estimated_tdee_kcal": 2269,
     "bmr_kcal": 1621,
@@ -34,7 +34,7 @@
     "baseline_weight_kg": 70.1,
     "baseline_body_fat_pct": 17.4,
     "baseline_date": "2026-12-28",
-    "updated_at": "2026-12-28",
-    "note": "按 2026-12-28 体态计算方法B休息日基底；脂肪按 25% 热量与 0.8 g/kg 下限取高值。"
+    "updated_at": "2026-12-29",
+    "note": "按 2026-12-28 体态计算方法B休息日基底；蛋白按 2.2 g/kg，脂肪按 25% 热量与 0.8 g/kg 下限取高值，膳食纤维固定 25g/天。"
   }
 }

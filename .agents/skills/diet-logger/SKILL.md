@@ -121,9 +121,9 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
 | 指标 | 今日累计 | 缺口 |
 | :--- | ---: | ---: |
 | 热量 kcal | 1326.5 / 2470 | 1143.5 |
-| 蛋白 g | 75.0 / 126 | 51.0 |
+| 蛋白 g | 75.0 / 154 | 79.0 |
 | 脂肪 g | 48.1 / 69 | 20.9 |
-| 碳水 g | 144.8 / 336 | 191.2 |
+| 碳水 g | 144.8 / 308 | 163.2 |
 | 纤维 g | 4.2 / 25 | 20.8 |
 | 肌酸 g | 0.0 / 5.0 | 未打卡 |
 
@@ -161,7 +161,7 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
 ## 工作流 4：收到健身训练记录（方法 B 动态碳水加成）
 
 当前项目采用**方法 B（底层休息日基底 + 单次训练动态加碳水）**：
-- **休息日基底**：$\text{BMR} \times 1.40 + 200\text{ kcal}$（蛋白 `1.8 g/kg`；脂肪取 `0.8 g/kg` 与 `目标热量 × 25% ÷ 9` 中较高值；纤维约 `10 g/1000 kcal`）。
+- **休息日基底**：$\text{BMR} \times 1.40 + 200\text{ kcal}$（蛋白 `2.2 g/kg`；脂肪取 `0.8 g/kg` 与 `目标热量 × 25% ÷ 9` 中较高值；纤维固定 `25 g/天`，训练日不额外上浮）。
 - **力量训练消耗公式**：$\text{消耗} = \text{组数} \times 12.5 \times (\text{体重}/70) \times \text{肌群系数} \times \text{强度系数}$（四舍五入到 10 kcal）。
   - 肌群系数：`legs/lower/full_body = 1.20`，`push/pull/upper = 1.00`，`arms_shoulders = 0.75`，`core = 0.70`。
   - 强度系数：`light (RPE ≤ 6.5) = 0.85`，`moderate (RPE 7–8) = 1.00`，`hard (RPE ≥ 8.5) = 1.20`。

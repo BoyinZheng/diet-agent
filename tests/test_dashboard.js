@@ -36,15 +36,17 @@ const parsed = api.parseCSV('date,exercises,note\r\n2026-12-28,"row one, with co
 assert.equal(parsed.length, 1);
 assert.equal(parsed[0].exercises, 'row one, with comma\nrow "two"');
 assert.equal(parsed[0].note, "ok");
-const profile = { goal: { target_mode: "method_b_dynamic", phase: "bulk", training_extra_surplus_kcal: 100, fiber_g_per_1000kcal: 14 },
+const profile = { goal: { target_mode: "method_b_dynamic", phase: "bulk", training_extra_surplus_kcal: 100, fiber_daily_target_g: 25 },
   targets: { initialized: true, mode: "method_b_dynamic", baseline_date: "2026-12-28", calories_kcal: 2470,
-    protein_g: 126, fat_g: 69, carbs_g: 336 } };
+    protein_g: 154, fat_g: 69, carbs_g: 308 } };
 state.workouts = [{ date: "2026-12-28", workout_type: "pull", total_sets: "18", duration_min: "50", estimated_burn_kcal: "190" }];
 let eff = api.getEffectiveTargetsForDay("2026-12-28", profile);
 assert.equal(eff.calories_kcal, 2760);
-assert.equal(eff.carbs_g, 409);
-assert.equal(eff.fiber_g, 39);
+assert.equal(eff.carbs_g, 381);
+assert.equal(eff.fiber_g, 25);
 assert.equal(eff.extra, 100);
+const legacyFiberProfile = { ...profile, goal: { target_mode: "method_b_dynamic", phase: "bulk", training_extra_surplus_kcal: 100, fiber_g_per_1000kcal: 10 } };
+assert.equal(api.getEffectiveTargetsForDay("2026-12-28", legacyFiberProfile).fiber_g, 28);
 assert.equal(api.getEffectiveTargetsForDay("2026-12-27", profile).is_before_target_effective_date, true);
 const half = { goal: profile.goal, targets: { initialized: true, mode: "method_b_dynamic", baseline_date: "2026-12-01",
   calories_kcal: 1000, protein_g: 100, fat_g: 50, carbs_g: 38 } };

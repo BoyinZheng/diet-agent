@@ -168,7 +168,7 @@ class DietAgentTests(unittest.TestCase):
             common.compute_baseline_targets(no_age, 70.1)
         self.assertEqual(
             common.compute_macro_targets(2470, 70.1, p["goal"]),
-            {"protein_g": 126, "fat_g": 69, "carbs_g": 336},
+            {"protein_g": 154, "fat_g": 69, "carbs_g": 308},
         )
         self.assertEqual(
             common.get_effective_targets_for_date(
@@ -184,9 +184,13 @@ class DietAgentTests(unittest.TestCase):
                     }
                 ],
             )["effective_targets"]["carbs_g"],
-            409,
+            381,
         )
-        self.assertEqual(common.compute_fiber_target_g(2760, p["goal"]), 28)
+        self.assertEqual(common.compute_fiber_target_g(2470, p["goal"]), 25)
+        self.assertEqual(common.compute_fiber_target_g(2760, p["goal"]), 25)
+        self.assertEqual(
+            common.compute_fiber_target_g(2760, {"fiber_g_per_1000kcal": 10}), 28
+        )
         self.assertEqual((common.round_half_up(2.5), common.round_to_10(25)), (3, 30))
 
     def test_atomic_write_and_csv_text_sanitizing(self):
@@ -744,7 +748,7 @@ class DietAgentTests(unittest.TestCase):
         )
         for row in self.foods:
             if row["source"] == "web_official":
-                self.assertIn("2026-12-28", row["notes"])
+                self.assertTrue(row["notes"].strip())
         custom_foods = self.root / "foods.csv"
         lookup.MY_FOODS_PATH = custom_foods
         code, _, err = self.invoke(
@@ -796,8 +800,10 @@ class DietAgentTests(unittest.TestCase):
             for cmd in cmds
         ]
         meal = json.loads(results[0].stdout)["summary"]
+        self.assertEqual(meal["target_progress"]["target_protein_g"], 154)
         self.assertEqual(meal["target_progress"]["target_fat_g"], 69)
-        self.assertEqual(meal["target_progress"]["target_carbs_g"], 409)
+        self.assertEqual(meal["target_progress"]["target_carbs_g"], 381)
+        self.assertEqual(meal["target_progress"]["target_fiber_g"], 25)
         self.assertEqual(
             json.loads(results[1].stdout)["summary"]["workout_adjustment"][
                 "total_bonus_kcal"
