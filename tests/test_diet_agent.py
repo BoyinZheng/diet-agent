@@ -186,7 +186,7 @@ class DietAgentTests(unittest.TestCase):
             )["effective_targets"]["carbs_g"],
             409,
         )
-        self.assertEqual(common.compute_fiber_target_g(2760, p["goal"]), 39)
+        self.assertEqual(common.compute_fiber_target_g(2760, p["goal"]), 28)
         self.assertEqual((common.round_half_up(2.5), common.round_to_10(25)), (3, 30))
 
     def test_atomic_write_and_csv_text_sanitizing(self):
@@ -395,8 +395,8 @@ class DietAgentTests(unittest.TestCase):
         self.assertEqual(result["meal_added"][0]["meal_type"], "breakfast")
         self.assertEqual(result["meal_added"][0]["source_tier"], "tier1_personal")
         self.assertEqual(result["meal_added"][0]["fiber_g"], "4.0")
-        self.assertEqual(result["summary"]["target_progress"]["target_fiber_g"], 35)
-        self.assertEqual(result["summary"]["target_progress"]["remaining_fiber_g"], 31)
+        self.assertEqual(result["summary"]["target_progress"]["target_fiber_g"], 25)
+        self.assertEqual(result["summary"]["target_progress"]["remaining_fiber_g"], 21)
         self.assertNotEqual(
             self.invoke(
                 log_meal,

@@ -18,7 +18,7 @@
     "weekly_gain_pct_max": 0.35,
     "creatine_daily_target_g": 5,
     "target_fat_pct": 0.25,
-    "fiber_g_per_1000kcal": 14
+    "fiber_g_per_1000kcal": 10
   },
   "targets": {
     "initialized": true,

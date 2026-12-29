@@ -242,7 +242,7 @@ def compute_macro_targets(target_kcal: int, weight_kg: float, goal: dict) -> dic
 
 
 def compute_fiber_target_g(kcal: int, goal: dict) -> int:
-    return round_half_up(kcal * float(goal.get("fiber_g_per_1000kcal", 14)) / 1000)
+    return round_half_up(kcal * float(goal.get("fiber_g_per_1000kcal", 10)) / 1000)
 
 
 def target_mode(profile: dict) -> str:

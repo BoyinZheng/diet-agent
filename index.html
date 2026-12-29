@@ -542,7 +542,7 @@
       return {
         ...info, initialized: true, baseKcal, calories_kcal: kcal, protein_g: protein, fat_g: fat,
         carbs_g: carbs, bonusCarbs: carbs - Number(targets.carbs_g),
-        fiber_g: Math.round(kcal * Number(goal.fiber_g_per_1000kcal ?? 14) / 1000)
+        fiber_g: Math.round(kcal * Number(goal.fiber_g_per_1000kcal ?? 10) / 1000)
       };
     }
 
