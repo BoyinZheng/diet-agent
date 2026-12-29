@@ -577,10 +577,10 @@
         if (eff.initialized) {
           if (eff.mode === "method_b_dynamic") {
             tStr = eff.isTraining
-              ? `方法B训练日目标 ${eff.calories_kcal} kcal（基底 ${eff.baseKcal} + 训练加成 ${eff.bonusKcal}）· 蛋白 ${eff.protein_g}g / 脂肪 ${eff.fat_g}g / 碳水 ${eff.carbs_g}g`
-              : `方法B休息日基底 ${eff.baseKcal} kcal（蛋白 ${eff.protein_g}g / 脂肪 ${eff.fat_g}g / 碳水 ${eff.carbs_g}g · 训练后动态加碳水）`;
+              ? `方法B训练日目标 ${eff.calories_kcal} kcal（基底 ${eff.baseKcal} + 训练加成 ${eff.bonusKcal}）· 蛋白 ${eff.protein_g}g / 脂肪 ${eff.fat_g}g / 碳水 ${eff.carbs_g}g / 纤维 ${eff.fiber_g}g`
+              : `方法B休息日基底 ${eff.baseKcal} kcal（蛋白 ${eff.protein_g}g / 脂肪 ${eff.fat_g}g / 碳水 ${eff.carbs_g}g / 纤维 ${eff.fiber_g}g · 训练后动态加碳水）`;
           } else {
-            tStr = `每日目标 ${eff.calories_kcal} kcal（蛋白 ${eff.protein_g}g / 脂肪 ${eff.fat_g}g / 碳水 ${eff.carbs_g}g）`;
+            tStr = `每日目标 ${eff.calories_kcal} kcal（蛋白 ${eff.protein_g}g / 脂肪 ${eff.fat_g}g / 碳水 ${eff.carbs_g}g / 纤维 ${eff.fiber_g}g）`;
           }
         }
         document.getElementById("profile-summary").textContent = `身高 ${u.height_cm}cm · ${tStr}`;
@@ -723,6 +723,7 @@
             <td class="num">${parseFloat(r.protein_g || 0).toFixed(1)}g</td>
             <td class="num">${parseFloat(r.fat_g || 0).toFixed(1)}g</td>
             <td class="num">${parseFloat(r.carbs_g || 0).toFixed(1)}g</td>
+            <td class="num">${parseFloat(r.fiber_g || 0).toFixed(1)}g</td>
           </tr>
         `).join("");
         tableWrap.innerHTML = `
@@ -731,7 +732,7 @@
               <tr>
                 <th>时间</th><th>餐次</th><th>食物</th>
                 <th class="num">分量</th><th class="num">热量(kcal)</th>
-                <th class="num">蛋白</th><th class="num">脂肪</th><th class="num">碳水</th>
+                <th class="num">蛋白</th><th class="num">脂肪</th><th class="num">碳水</th><th class="num">纤维</th>
               </tr>
             </thead>
             <tbody>${rowsHtml}</tbody>
