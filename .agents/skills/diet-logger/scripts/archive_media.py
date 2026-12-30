@@ -149,8 +149,9 @@ def run_gdrive(
     deadline: float | None = None,
     expect_json: bool = True,
 ) -> Any:
-    """Run bare `gdrive` CLI. Retries readonly calls once on transient errors; never retries mutate."""
-    if not shutil.which(GDRIVE_BIN):
+    """Run bare `gdrive` CLI (resolved via PATH so Windows .cmd shims work). Retries readonly calls once on transient errors; never retries mutate."""
+    gdrive_bin = shutil.which(GDRIVE_BIN)
+    if not gdrive_bin:
         raise ArchiveError("CLI_NOT_FOUND", "未找到 gdrive CLI（请先在云端/本地启用并授权 Google Drive 插件）")
 
     is_readonly = bool(args) and args[0] == "readonly"
@@ -161,7 +162,7 @@ def run_gdrive(
         call_timeout = _effective_timeout(timeout, deadline)
         try:
             proc = subprocess.run(
-                [GDRIVE_BIN, *args],
+                [gdrive_bin, *args],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

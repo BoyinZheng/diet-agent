@@ -5,17 +5,20 @@ import copy
 import csv
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".agents/skills/diet-logger/scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import archive_media
 import common
 import sync_body_metrics
 import weekly_review
@@ -396,6 +399,20 @@ class MuscleMassAndReviewTests(unittest.TestCase):
         # Rest day matches target exactly
         self.assertEqual(by_type["rest"]["avg_delta"]["calories_kcal"], 0.0)
         self.assertEqual(by_type["rest"]["avg_delta"]["fiber_g"], 0.0)
+
+    def test_archive_media_uses_resolved_gdrive_shim_path(self) -> None:
+        shim = r"C:\shims\gdrive.CMD"
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '{"ok": true}', "")
+
+        with patch.object(archive_media.shutil, "which", return_value=shim), \
+             patch.object(archive_media.subprocess, "run", side_effect=fake_run):
+            out = archive_media.run_gdrive(["readonly", "quota", "--json"])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(seen_cmds, [[shim, "readonly", "quota", "--json"]])
 
 
 if __name__ == "__main__":
