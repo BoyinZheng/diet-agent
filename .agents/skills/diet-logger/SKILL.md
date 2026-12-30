@@ -170,15 +170,16 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
 
 ---
 
-## 工作流 3：收到康乐达日记体重/体脂截图（单条或批量入库）
+## 工作流 3：收到康乐达日记体重/体脂/肌肉量截图（单条或批量入库）
 
-1. 从截图中识别出全部有效记录的**日期（`YYYY-MM-DD`）、体重（`weight_kg`）、体脂率（`body_fat_pct`，无则留空）**。
+1. 从截图中识别出全部有效记录的**日期（`YYYY-MM-DD`）、体重（`weight_kg`）、体脂率（`body_fat_pct`，无则留空）、肌肉量（`muscle_mass_kg`，详细报告图必提，无则留空）**。
    - 若同一天有多条称重，优先取**早晨空腹**那一条（或按时间最新的一条）。
-2. 调用批量入库脚本（按日期自动去重并排序；若 `config/profile.json` 尚未初始化基线，会自动用最新体重/体脂率算好 Katch-McArdle 增肌目标）：
+   - 仅提取体重、体脂率与肌肉量，不记录体水分率、内脏脂肪等级、秤测基础代谢、BMI 或综合评分等额外项。
+2. 调用批量入库脚本（按日期自动去重并排序，同日重复录入若未提供体脂率或肌肉量会自动保留已有值；若 `config/profile.json` 尚未初始化基线，会自动用最新体重/体脂率算好 Katch-McArdle 增肌目标）：
    ```bash
    python .agents/skills/diet-logger/scripts/sync_body_metrics.py --records-json '[
-     {"date":"2026-12-21","weight_kg":72.4,"body_fat_pct":16.5},
-     {"date":"2026-12-27","weight_kg":72.6,"body_fat_pct":16.4}
+     {"date":"2026-12-21","weight_kg":72.4,"body_fat_pct":16.5,"muscle_mass_kg":57.2},
+     {"date":"2026-12-27","weight_kg":72.6,"body_fat_pct":16.4,"muscle_mass_kg":57.5}
    ]'
    ```
 3. 顺手运行一次 `weekly_review.py` 查看趋势状态（不自动改已有目标），然后提交推送，并在推送后按顶部「原图归档规范」调用 `archive_media.py --kind body` 归档体脂截图（失败不阻塞）：
@@ -188,7 +189,7 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
    git commit -m "log(body): batch import tanita weigh-ins"
    git push
    ```
-4. 回复用户：已录入哪几天、最新体重与 7 日均重；若首次初始化了基线则展示新的每日目标（含热量、蛋白、脂肪、碳水与膳食纤维参考目标）；若满 14 天且有调整建议则请用户确认是否应用。
+4. 回复用户：已录入哪几天、最新体重/体脂/肌肉量与 7 日均重；若首次初始化了基线则展示新的每日目标（含热量、蛋白、脂肪、碳水与膳食纤维参考目标）；若满 14 天且有调整建议则请用户确认是否应用。
 
 ---
 
@@ -229,7 +230,9 @@ python .agents/skills/diet-logger/scripts/log_workout.py \
 python .agents/skills/diet-logger/scripts/weekly_review.py
 ```
 
-- **严禁自动修改目标**！只有当用户明确回复同意调整后，才执行：
+周复盘汇报（含每周一定时周报）务必围绕以下两点清晰回答：
+1. **过去一周肌肉量变化**：直接引用 `weekly_review.py` 输出的最新肌肉量、本周（近 7 天）vs 上周均值变化（或较前一次有效肌肉量变化）以及 28 天稳健趋势状态（样本未满时如实说明“仍在积累基线”），并结合同期体重与体脂率简评，不把单周 BIA 水分波动误判为纯肌增减。
+2. **是否有必要修正健身饮食计划**：结合 21 天体重趋势、完整饮食执行度、训练日/休息日宏量结构（如蛋白是否达标、高脂是否挤占训练日碳水、膳食纤维缺口）以及肌肉量长期方向，给出明确的「维持现状 / 建议微调」结论；**严禁自动修改目标**！只有当用户明确回复同意调整后，才执行：
   ```bash
   python .agents/skills/diet-logger/scripts/weekly_review.py --apply-suggested
   ```
@@ -237,4 +240,4 @@ python .agents/skills/diet-logger/scripts/weekly_review.py
   ```bash
   python .agents/skills/diet-logger/scripts/sync_body_metrics.py --recalc-baseline
   ```
-  随后 `git add config/profile.json && git commit && git push`。
+  随后 `git add -- config/profile.json && git commit && git push`。

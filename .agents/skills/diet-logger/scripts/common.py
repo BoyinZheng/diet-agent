@@ -60,6 +60,7 @@ BODY_METRICS_HEADERS = [
     "date",
     "weight_kg",
     "body_fat_pct",
+    "muscle_mass_kg",
     "source",
     "recorded_at",
 ]

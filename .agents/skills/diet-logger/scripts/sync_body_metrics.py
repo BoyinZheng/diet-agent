@@ -1,13 +1,14 @@
-"""Upsert single or batch body metrics (weight & body fat %) into data/body_metrics.csv.
+"""Upsert single or batch body metrics (weight, body fat %, muscle mass) into data/body_metrics.csv.
 
 Supports single-day CLI args as well as --records-json for batch importing
-multiple days extracted from a 康乐达日记 history screenshot.
+multiple days extracted from a 康乐达日记 screenshot.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from typing import Any
 
@@ -31,6 +32,8 @@ def normalize_body_fat(raw: str | float | None) -> float | None:
     val = parse_flexible_float(raw)
     if val is None:
         return None
+    if not math.isfinite(val):
+        raise ValueError("体脂率必须是有限数值")
     if 0.0 < val < 1.0:
         val *= 100.0
     if not (3.0 <= val <= 60.0):
@@ -42,8 +45,31 @@ def normalize_weight(raw: str | float | None) -> float:
     val = parse_flexible_float(raw)
     if val is None:
         raise ValueError("缺少体重数值 (weight_kg)")
+    if not math.isfinite(val):
+        raise ValueError("体重必须是有限数值")
     if not (30.0 <= val <= 250.0):
         raise ValueError(f"体重 {val:.2f} kg 超出合理范围 [30, 250]，已拒绝写入")
+    return round(val, 2)
+
+
+def normalize_muscle_mass(
+    raw: str | float | None,
+    weight_kg: float,
+    body_fat_pct: float | None = None,
+) -> float | None:
+    val = parse_flexible_float(raw)
+    if val is None:
+        return None
+    if not math.isfinite(val):
+        raise ValueError("肌肉量必须是有限数值")
+    if not (15.0 <= val < weight_kg):
+        raise ValueError(f"肌肉量 {val:.2f} kg 超出合理范围 [15, 体重 {weight_kg:.2f})，已拒绝写入")
+    if body_fat_pct is not None:
+        lbm = weight_kg * (1.0 - body_fat_pct / 100.0)
+        if val > lbm + 0.5:
+            raise ValueError(
+                f"肌肉量 {val:.2f} kg 高于去脂体重 {lbm:.2f} kg（容差 0.5 kg），请核对体重/体脂/肌肉量"
+            )
     return round(val, 2)
 
 
@@ -69,11 +95,21 @@ def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_scre
         seen.add(day)
         weight_kg = normalize_weight(item.get("weight_kg"))
         body_fat_pct = normalize_body_fat(item.get("body_fat_pct"))
+        raw_muscle = item.get("muscle_mass_kg")
         source = sanitize_csv_text(item.get("source") or default_source)
 
         prev = by_date.get(day)
+        prev_weight = parse_flexible_float(prev.get("weight_kg")) if prev and prev.get("weight_kg") else None
+        same_weigh_in = prev_weight is not None and abs(weight_kg - prev_weight) <= 1.0
         if body_fat_pct is None and prev and prev.get("body_fat_pct"):
             body_fat_pct = float(prev["body_fat_pct"])
+
+        muscle_mass_kg = normalize_muscle_mass(raw_muscle, weight_kg, body_fat_pct)
+        if muscle_mass_kg is None and prev and prev.get("muscle_mass_kg") and same_weigh_in:
+            try:
+                muscle_mass_kg = normalize_muscle_mass(prev["muscle_mass_kg"], weight_kg, body_fat_pct)
+            except ValueError:
+                muscle_mass_kg = None
 
         if day in by_date:
             updated += 1
@@ -84,6 +120,7 @@ def sync_batch(records: list[dict[str, Any]], default_source: str = "tanita_scre
             "date": day,
             "weight_kg": f"{weight_kg:.2f}",
             "body_fat_pct": f"{body_fat_pct:.2f}" if body_fat_pct is not None else "",
+            "muscle_mass_kg": f"{muscle_mass_kg:.2f}" if muscle_mass_kg is not None else "",
             "source": source,
             "recorded_at": recorded_at,
         }
@@ -145,12 +182,13 @@ def recalc_baseline_from_latest() -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="写入单条或批量体重与体脂率到 data/body_metrics.csv")
+    parser = argparse.ArgumentParser(description="写入单条或批量体重、体脂率与肌肉量到 data/body_metrics.csv")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--records-json", help="JSON 数组，每项含 date/weight_kg/body_fat_pct")
+    mode.add_argument("--records-json", help="JSON 数组，每项含 date/weight_kg，可选 body_fat_pct/muscle_mass_kg")
     parser.add_argument("--date", default="", help="单条日期 YYYY-MM-DD（默认今天北京时间）")
     mode.add_argument("--weight", default="", help="单条体重 (kg)")
     parser.add_argument("--body-fat", default="", help="单条体脂率（支持 16.5 或 0.165）")
+    parser.add_argument("--muscle-mass", default="", help="单条肌肉量 (kg)")
     parser.add_argument("--source", default="tanita_screenshot", help="数据来源标识")
     parser.add_argument(
         "--recalc-baseline",
@@ -176,6 +214,7 @@ def main() -> None:
                         "date": parse_flexible_date(args.date),
                         "weight_kg": args.weight,
                         "body_fat_pct": args.body_fat,
+                        "muscle_mass_kg": args.muscle_mass,
                         "source": args.source,
                     }
                 ],
