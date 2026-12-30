@@ -263,6 +263,87 @@ def _search_exact_folders(
     ]
 
 
+def verify_private_drive_item(
+    item_id: str,
+    *,
+    expect_folder: bool,
+    expected_name: str | None = None,
+    expected_parent: str | None = None,
+    allowed_mime_prefixes: tuple[str, ...] = (),
+    timeout: float,
+    deadline: float | None,
+) -> dict[str, Any]:
+    """Fail-closed privacy & integrity verification shared by Drive folders and candidate files.
+
+    Note: live `gdrive readonly info --json` omits `shared`/`trashed` when false (Go omitempty).
+    When present, both fields must be strictly boolean `False`; ownership + single-owner
+    permissions provide fail-closed protection against any sharing even when `shared` is omitted.
+    """
+    invalid_code = "INVALID_FOLDER" if expect_folder else "INVALID_FILE"
+    trashed_code = "FOLDER_TRASHED" if expect_folder else "FILE_TRASHED"
+    not_private_code = "FOLDER_NOT_PRIVATE" if expect_folder else "FILE_NOT_PRIVATE"
+    label = "目录" if expect_folder else "文件"
+
+    info = run_gdrive(
+        ["readonly", "info", item_id, "--json"],
+        timeout=timeout,
+        deadline=deadline,
+        expect_json=True,
+    )
+    if not isinstance(info, dict) or info.get("id") != item_id:
+        raise ArchiveError(invalid_code, f"目标{label}元数据校验失败")
+
+    mime = info.get("mimeType")
+    if not isinstance(mime, str) or not mime:
+        raise ArchiveError(invalid_code, f"目标 Drive {label}缺少有效 MIME 类型")
+    if expect_folder:
+        if mime != FOLDER_MIME:
+            raise ArchiveError(invalid_code, "目标 Drive 对象不是文件夹")
+    else:
+        if mime == FOLDER_MIME or mime.startswith("application/vnd.google-apps."):
+            raise ArchiveError(invalid_code, "目标 Drive 对象不是受支持的原始图片文件")
+        if allowed_mime_prefixes and not any(mime.startswith(p) for p in allowed_mime_prefixes):
+            raise ArchiveError(invalid_code, "目标 Drive 文件类型不在允许范围内")
+
+    if "trashed" in info and info["trashed"] is not False:
+        raise ArchiveError(trashed_code, f"目标 Drive {label}位于回收站或状态异常，已中止操作")
+    if "shared" in info and info["shared"] is not False:
+        raise ArchiveError(not_private_code, f"目标 Drive {label}已共享或共享状态异常，已中止操作以保护隐私")
+    if expected_name is not None and info.get("name") != expected_name:
+        raise ArchiveError(invalid_code, f"目标 Drive {label}名称不匹配")
+    if expected_parent is not None:
+        parents = info.get("parents")
+        if not isinstance(parents, list) or expected_parent not in parents:
+            raise ArchiveError(invalid_code, f"目标 Drive {label}不属于预期父目录，已中止操作")
+
+    owners = info.get("owners")
+    if not isinstance(owners, list) or len(owners) != 1 or not isinstance(owners[0], dict) or owners[0].get("me") is not True:
+        raise ArchiveError(not_private_code, f"无法确认目标 Drive {label}仅为本人单一独占，已中止操作")
+    owner_perm_id = owners[0].get("permissionId")
+    if not isinstance(owner_perm_id, str) or not owner_perm_id.strip():
+        raise ArchiveError(not_private_code, f"目标 Drive {label}缺少所有者权限标识，已中止操作以保护隐私")
+    owner_perm_id = owner_perm_id.strip()
+
+    perms = info.get("permissions")
+    if not isinstance(perms, list) or not perms:
+        perms = run_gdrive(
+            ["readonly", "permissions", item_id, "--json"],
+            timeout=timeout,
+            deadline=deadline,
+            expect_json=True,
+        )
+    if not isinstance(perms, list) or len(perms) != 1:
+        raise ArchiveError(not_private_code, f"目标 Drive {label}权限非本人单一所有，已中止操作以保护隐私")
+
+    perm = perms[0]
+    if not isinstance(perm, dict) or perm.get("type") != "user" or perm.get("role") != "owner":
+        raise ArchiveError(not_private_code, f"目标 Drive {label}存在非本人访问权限，已中止操作以保护隐私")
+    perm_id = perm.get("id")
+    if not isinstance(perm_id, str) or perm_id.strip() != owner_perm_id:
+        raise ArchiveError(not_private_code, f"目标 Drive {label}权限标识与本人不一致，已中止操作以保护隐私")
+    return info
+
+
 def verify_private_folder(
     folder_id: str,
     *,
@@ -272,52 +353,14 @@ def verify_private_folder(
     deadline: float | None,
 ) -> None:
     """Fail-closed privacy & integrity verification for target Drive folders."""
-    info = run_gdrive(
-        ["readonly", "info", folder_id, "--json"],
+    verify_private_drive_item(
+        folder_id,
+        expect_folder=True,
+        expected_name=expected_name,
+        expected_parent=expected_parent,
         timeout=timeout,
         deadline=deadline,
-        expect_json=True,
     )
-    if not isinstance(info, dict) or info.get("id") != folder_id:
-        raise ArchiveError("INVALID_FOLDER", "目标目录元数据校验失败")
-    if info.get("mimeType") != FOLDER_MIME:
-        raise ArchiveError("INVALID_FOLDER", "目标 Drive 对象不是文件夹")
-    if info.get("trashed") is True:
-        raise ArchiveError("FOLDER_TRASHED", "目标 Drive 目录位于回收站，已中止归档")
-    if info.get("shared") is True:
-        raise ArchiveError("FOLDER_NOT_PRIVATE", "目标 Drive 目录已开启共享，已中止归档以保护隐私")
-    if expected_name is not None and info.get("name") != expected_name:
-        raise ArchiveError("INVALID_FOLDER", "目标 Drive 目录名称不匹配")
-    if expected_parent is not None:
-        parents = info.get("parents")
-        if not isinstance(parents, list) or expected_parent not in parents:
-            raise ArchiveError("INVALID_FOLDER", "目标月份目录不属于预期根目录，已中止归档")
-
-    owners = info.get("owners")
-    if not isinstance(owners, list) or len(owners) != 1 or not isinstance(owners[0], dict) or owners[0].get("me") is not True:
-        raise ArchiveError("FOLDER_NOT_PRIVATE", "无法确认目标 Drive 目录仅为本人单一独占，已中止归档")
-    owner_perm_id = owners[0].get("permissionId")
-    if not isinstance(owner_perm_id, str) or not owner_perm_id.strip():
-        raise ArchiveError("FOLDER_NOT_PRIVATE", "目标 Drive 目录缺少所有者权限标识，已中止归档以保护隐私")
-    owner_perm_id = owner_perm_id.strip()
-
-    perms = info.get("permissions")
-    if not isinstance(perms, list) or not perms:
-        perms = run_gdrive(
-            ["readonly", "permissions", folder_id, "--json"],
-            timeout=timeout,
-            deadline=deadline,
-            expect_json=True,
-        )
-    if not isinstance(perms, list) or len(perms) != 1:
-        raise ArchiveError("FOLDER_NOT_PRIVATE", "目标 Drive 目录权限非本人单一所有，已中止归档以保护隐私")
-
-    perm = perms[0]
-    if not isinstance(perm, dict) or perm.get("type") != "user" or perm.get("role") != "owner":
-        raise ArchiveError("FOLDER_NOT_PRIVATE", "目标 Drive 目录存在非本人访问权限，已中止归档以保护隐私")
-    perm_id = perm.get("id")
-    if not isinstance(perm_id, str) or perm_id.strip() != owner_perm_id:
-        raise ArchiveError("FOLDER_NOT_PRIVATE", "目标 Drive 目录权限标识与本人不一致，已中止归档以保护隐私")
 
 
 def _extract_id_if_present(payload: Any) -> str | None:

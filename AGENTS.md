@@ -6,7 +6,7 @@
 
 1. **严禁提交任何餐食原图、配料表原图或康乐达截图**到 Git 仓库（只记录文字与结构化数值）；原图仅归档至个人私有 Google Drive（`DietAgent/YYYY-MM/`），严禁在公开 CSV/JSON 或提交记录中写入 Drive 分享链接或文件/目录 ID。
 2. **严禁提交个人敏感信息**：真实姓名、手机号、外卖收货地址、学校/公司精确门牌号、任何 API Key 或 Token。
-3. 餐食、训练、补剂、个人食物库的所有自由文本字段只写对应食物、烹饪或训练特征，不写位置、身份、联系方式或其他敏感信息。
+3. 餐食、训练、补剂、个人食物库的所有自由文本字段只写对应食物、烹饪或训练特征（`data/my_foods.csv` 的 `notes` 末尾允许附加约定的双审状态后缀 `[AGY已核 YYYY-MM-DD | Codex已核 YYYY-MM-DD]` 或 `[AGY已核 YYYY-MM-DD | Codex未核]`），不写位置、身份、联系方式或其他敏感信息。
 
 ## 二、日常记录与交互规范
 
@@ -27,6 +27,7 @@
 8. **时区统一**：所有日期与时间默认按北京时间（`Asia/Shanghai`, UTC+8）记录。
 9. **Git 同步与推送规范**：每次工作流开始读写前（工作区干净时），先执行 `git pull --rebase origin main` 同步远端 `main` 最新状态（防止旧云端会话或本地副本基于过期数据操作；已有未提交改动时不要中途重复 rebase）；提交前先用 `git status --short` 确认无图片或敏感文件，仅精准暂存本次变更的具体文件（禁止整目录 `git add data/` 或 `config/`），提交后执行 `git push origin main`；若推送因远端领先被拒，再执行 `git pull --rebase origin main`（如有 CSV 冲突须合并保留双方有效记录，不得覆盖丢行）并重新推送。
 10. **原图私有归档（Google Drive，非阻塞）**：当收到餐食照、营养成分表照或康乐达体脂截图，且当前环境可读取原图本地文件路径并启用了 Google Drive 插件（`gdrive`）时，在完成主记账与 `git push` 后（若仅为补发原图且无 CSV 变更，可直接归档）调用 `.agents/skills/diet-logger/scripts/archive_media.py` 将原图按月归档至个人私有目录 `DietAgent/YYYY-MM/`。脚本仅按文件头魔数识别图片格式、校验目标目录为本人独占且未共享、按月目录全量列举并以 SHA-256 前 16 位去重（兼容旧 8 位文件）、仅在系统临时目录中转并受总时间预算约束；严禁开启分享、严禁在仓库内创建图片临时文件、严禁将 Drive 链接或 ID 写入公开仓库。若插件未启用、目录非私有、上传失败或超时状态未知，**绝不阻塞正常记账与推送**，也禁止盲目重试上传，仅在回复末尾简短提醒一句即可。
+11. **存档食物定期双审边界（`audit_foods.py`）**：后台定时执行的个人食物库双审任务（AGY × Codex）**豁免**日常记餐的自动 `git pull`、自动缓存、自动提交与自动推送规则；后台阶段仅允许执行受控只读流程（`audit_foods.py snapshot / fetch-photos / run-codex / cleanup`），严禁修改仓库文件、严禁调用 Drive `mutate`、严禁下载或传输 `body` 体脂截图、严禁在仓库内落盘参考图或输出 Drive ID/链接。所有 `data/my_foods.csv` 数值变更及双状态标记写入均须等待用户明确回复确认后通过 `audit_foods.py apply` 执行，且永不回溯修改历史 `data/meals/*.csv`。
 
 ## 三、回复风格（适配手机屏幕）
 

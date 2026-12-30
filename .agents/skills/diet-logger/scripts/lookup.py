@@ -10,6 +10,7 @@ import argparse
 import json
 import re
 import sys
+from datetime import date
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -17,11 +18,191 @@ from common import (
     CFCD_DB_PATH,
     MY_FOODS_HEADERS,
     MY_FOODS_PATH,
+    now_beijing,
     read_csv_rows,
     sanitize_csv_text,
     valid_number,
     write_csv_rows,
 )
+
+# Dual-reviewer audit suffix grammar (must sit at the very end of `notes`):
+#   [AGY已核 YYYY-MM-DD | Codex已核 YYYY-MM-DD]
+#   [AGY已核 YYYY-MM-DD | Codex未核]
+VALID_AUDIT_TAG_RE = re.compile(
+    r"(?:^| )\[AGY已核 (\d{4}-\d{2}-\d{2}) \| (?:Codex已核 (\d{4}-\d{2}-\d{2})|Codex未核)\]$"
+)
+ANY_AUDIT_BRACKET_RE = re.compile(
+    r"\[[^\]]*(?:AGY已核|AGY未核|Codex已核|Codex未核)[^\]]*\]"
+)
+ANY_AUDIT_TOKEN_RE = re.compile(r"AGY已核|AGY未核|Codex已核|Codex未核")
+
+
+def _parse_iso_date_not_future(raw: str, ref_today: date) -> tuple[date | None, str | None]:
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError:
+        return None, f"审核标记包含无效日期: {raw}"
+    if parsed > ref_today:
+        return None, f"审核标记包含未来日期: {raw}（当前北京时间 {ref_today.isoformat()}）"
+    return parsed, None
+
+
+def strip_audit_tags(notes: str) -> str:
+    """Remove any trailing or embedded dual-audit bracket tags and normalize edge spacing."""
+    text = sanitize_csv_text(notes)
+    cleaned = ANY_AUDIT_BRACKET_RE.sub("", text)
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def parse_audit_tag(notes: str, *, today: date | None = None) -> dict[str, Any]:
+    """Strictly parse the trailing dual-reviewer audit suffix in `notes`."""
+    ref_today = today or now_beijing().date()
+    raw = "" if notes is None else str(notes)
+    match = VALID_AUDIT_TAG_RE.search(raw)
+    if match:
+        prefix = raw[: match.start()]
+        # Enforce at most one half-width space between business notes and tag (no extra trailing spaces)
+        if match.group(0).startswith(" ") and (not prefix or prefix.endswith(" ")):
+            return {
+                "status": "invalid_tag",
+                "valid": False,
+                "agy_verified": False,
+                "codex_verified": False,
+                "agy_date": None,
+                "codex_date": None,
+                "business_notes": strip_audit_tags(raw),
+                "raw_tag": match.group(0).lstrip(" "),
+                "error": "审核标记与原备注之间的空格格式不规范",
+            }
+        if ANY_AUDIT_TOKEN_RE.search(prefix):
+            return {
+                "status": "invalid_tag",
+                "valid": False,
+                "agy_verified": False,
+                "codex_verified": False,
+                "agy_date": None,
+                "codex_date": None,
+                "business_notes": strip_audit_tags(raw),
+                "raw_tag": match.group(0).lstrip(" "),
+                "error": "发现重复或非末尾的审核标记",
+            }
+        agy_str = match.group(1)
+        codex_str = match.group(2)
+        _, agy_err = _parse_iso_date_not_future(agy_str, ref_today)
+        if agy_err:
+            return {
+                "status": "invalid_tag",
+                "valid": False,
+                "agy_verified": False,
+                "codex_verified": False,
+                "agy_date": None,
+                "codex_date": None,
+                "business_notes": prefix,
+                "raw_tag": match.group(0).lstrip(" "),
+                "error": agy_err,
+            }
+        if codex_str is not None:
+            _, codex_err = _parse_iso_date_not_future(codex_str, ref_today)
+            if codex_err:
+                return {
+                    "status": "invalid_tag",
+                    "valid": False,
+                    "agy_verified": False,
+                    "codex_verified": False,
+                    "agy_date": None,
+                    "codex_date": None,
+                    "business_notes": prefix,
+                    "raw_tag": match.group(0).lstrip(" "),
+                    "error": codex_err,
+                }
+            return {
+                "status": "both_verified",
+                "valid": True,
+                "agy_verified": True,
+                "codex_verified": True,
+                "agy_date": agy_str,
+                "codex_date": codex_str,
+                "business_notes": prefix,
+                "raw_tag": match.group(0).lstrip(" "),
+                "error": None,
+            }
+        return {
+            "status": "agy_only",
+            "valid": True,
+            "agy_verified": True,
+            "codex_verified": False,
+            "agy_date": agy_str,
+            "codex_date": None,
+            "business_notes": prefix,
+            "raw_tag": match.group(0).lstrip(" "),
+            "error": None,
+        }
+
+    if ANY_AUDIT_TOKEN_RE.search(raw):
+        return {
+            "status": "invalid_tag",
+            "valid": False,
+            "agy_verified": False,
+            "codex_verified": False,
+            "agy_date": None,
+            "codex_date": None,
+            "business_notes": strip_audit_tags(raw),
+            "raw_tag": "",
+            "error": "发现残缺、非末尾或格式非法的审核标记",
+        }
+    return {
+        "status": "unverified",
+        "valid": True,
+        "agy_verified": False,
+        "codex_verified": False,
+        "agy_date": None,
+        "codex_date": None,
+        "business_notes": raw,
+        "raw_tag": "",
+        "error": None,
+    }
+
+
+def format_notes_with_audit_tag(
+    business_notes: str,
+    agy_date: str,
+    codex_date: str | None = None,
+    *,
+    today: date | None = None,
+) -> str:
+    """Attach a canonical dual-reviewer audit suffix to clean business notes."""
+    ref_today = today or now_beijing().date()
+    _, agy_err = _parse_iso_date_not_future(agy_date, ref_today)
+    if agy_err:
+        raise ValueError(agy_err)
+    if codex_date is not None:
+        _, codex_err = _parse_iso_date_not_future(codex_date, ref_today)
+        if codex_err:
+            raise ValueError(codex_err)
+        tag = f"[AGY已核 {agy_date} | Codex已核 {codex_date}]"
+    else:
+        tag = f"[AGY已核 {agy_date} | Codex未核]"
+    clean_business = strip_audit_tags(business_notes)
+    if ANY_AUDIT_TOKEN_RE.search(clean_business):
+        raise ValueError("业务备注包含残留审核标记文本，请清理后再打标")
+    return f"{clean_business} {tag}" if clean_business else tag
+
+
+def _substantive_food_key(row: dict[str, str]) -> tuple[Any, ...]:
+    """Compare all nutrition/serving/source/business-note fields (excluding aliases & audit tag)."""
+    serving_raw = (row.get("default_serving_g") or "").strip()
+    serving_val: float | None = round(float(serving_raw), 4) if serving_raw else None
+    return (
+        serving_val,
+        round(float(row.get("calories_kcal") or 0.0), 4),
+        round(float(row.get("protein_g") or 0.0), 4),
+        round(float(row.get("fat_g") or 0.0), 4),
+        round(float(row.get("carbs_g") or 0.0), 4),
+        round(float(row.get("fiber_g") or 0.0), 4),
+        sanitize_csv_text(row.get("source", "")),
+        strip_audit_tags(row.get("notes", "")),
+    )
 
 # Common Chinese meal shorthand aliases -> preferred canonical search terms
 QUERY_SYNONYMS: dict[str, list[str]] = {
@@ -180,6 +361,9 @@ def search_food(query: str, limit: int = 5) -> dict[str, Any]:
 
 def add_personal_food(args: argparse.Namespace) -> dict[str, Any]:
     rows = read_csv_rows(MY_FOODS_PATH)
+    clean_notes = strip_audit_tags(args.notes)
+    if ANY_AUDIT_TOKEN_RE.search(clean_notes):
+        raise ValueError("--notes 不应手工携带审核标记文本，请通过审核确认流程打标")
     new_row = {
         "name": sanitize_csv_text(args.name),
         "aliases": sanitize_csv_text(args.aliases),
@@ -190,12 +374,28 @@ def add_personal_food(args: argparse.Namespace) -> dict[str, Any]:
         "carbs_g": f"{valid_number(args.carbs, 'carbs'):.1f}",
         "fiber_g": f"{valid_number(args.fiber, 'fiber'):.1f}",
         "source": sanitize_csv_text(args.source),
-        "notes": sanitize_csv_text(args.notes),
+        "notes": clean_notes,
     }
 
     updated = False
+    audit_tag_action = "none"
     for i, r in enumerate(rows):
         if r.get("name", "").strip().lower() == new_row["name"].lower():
+            existing_tag = parse_audit_tag(r.get("notes", ""))
+            if existing_tag["valid"] and existing_tag["status"] in ("both_verified", "agy_only"):
+                try:
+                    same_substantive = _substantive_food_key(r) == _substantive_food_key(new_row)
+                except ValueError:
+                    same_substantive = False
+                if same_substantive:
+                    new_row["notes"] = (
+                        f"{clean_notes} {existing_tag['raw_tag']}" if clean_notes else existing_tag["raw_tag"]
+                    )
+                    audit_tag_action = "preserved"
+                else:
+                    audit_tag_action = "cleared"
+            elif existing_tag["status"] == "invalid_tag":
+                audit_tag_action = "cleared_invalid"
             rows[i] = new_row
             updated = True
             break
@@ -203,7 +403,12 @@ def add_personal_food(args: argparse.Namespace) -> dict[str, Any]:
         rows.append(new_row)
 
     write_csv_rows(MY_FOODS_PATH, MY_FOODS_HEADERS, rows)
-    return {"ok": True, "action": "updated" if updated else "inserted", "food": new_row}
+    return {
+        "ok": True,
+        "action": "updated" if updated else "inserted",
+        "audit_tag_action": audit_tag_action,
+        "food": new_row,
+    }
 
 
 def main() -> None:

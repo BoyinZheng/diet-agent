@@ -7,7 +7,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".agents/skills/diet-logger/scripts"
 sys.path.insert(0, str(SCRIPTS))
-import archive_media, common, log_meal, log_workout, lookup, sync_body_metrics, weekly_review
+import archive_media, audit_foods, common, log_meal, log_workout, lookup, sync_body_metrics, weekly_review
 
 DAY = "2026-12-28"
 
@@ -748,33 +748,33 @@ class DietAgentTests(unittest.TestCase):
         )
         for row in self.foods:
             if row["source"] == "web_official":
-                self.assertTrue(row["notes"].strip())
+                self.assertTrue(lookup.strip_audit_tags(row["notes"]).strip())
         custom_foods = self.root / "foods.csv"
-        lookup.MY_FOODS_PATH = custom_foods
-        code, _, err = self.invoke(
-            lookup, ["--add-personal", "--name", "测试食品", "--kcal", "nan"]
-        )
-        self.assertNotEqual(code, 0)
-        self.assertIn("有限非负数", err)
-        self.assertFalse(custom_foods.exists())
-        code, out, _ = self.invoke(
-            lookup,
-            [
-                "--add-personal",
-                "--name",
-                "测试食品",
-                "--kcal",
-                "120",
-                "--protein",
-                "10",
-                "--fat",
-                "5",
-                "--carbs",
-                "15",
-            ],
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["food"]["name"], "测试食品")
+        with patch.object(lookup, "MY_FOODS_PATH", custom_foods):
+            code, _, err = self.invoke(
+                lookup, ["--add-personal", "--name", "测试食品", "--kcal", "nan"]
+            )
+            self.assertNotEqual(code, 0)
+            self.assertIn("有限非负数", err)
+            self.assertFalse(custom_foods.exists())
+            code, out, _ = self.invoke(
+                lookup,
+                [
+                    "--add-personal",
+                    "--name",
+                    "测试食品",
+                    "--kcal",
+                    "120",
+                    "--protein",
+                    "10",
+                    "--fat",
+                    "5",
+                    "--carbs",
+                    "15",
+                ],
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["food"]["name"], "测试食品")
         cmds = [
             [sys.executable, "-B", str(SCRIPTS / "log_meal.py"), "--show-date", DAY],
             [sys.executable, "-B", str(SCRIPTS / "log_workout.py"), "--show-date", DAY],
@@ -1380,6 +1380,503 @@ class DietAgentTests(unittest.TestCase):
         res_budget = json.loads(out)
         self.assertEqual([r["error_code"] for r in res_budget["results"]], ["BUDGET_EXCEEDED", "BUDGET_EXCEEDED"])
         self.assertEqual(mocked.call_count, 0)
+
+    def test_audit_tags_and_lookup_invalidation_preservation(self):
+        ref = date(2026, 12, 30)
+        # Valid tags
+        both = lookup.parse_audit_tag("每100mL含273kJ [AGY已核 2026-12-29 | Codex已核 2026-12-30]", today=ref)
+        self.assertEqual(both["status"], "both_verified")
+        self.assertEqual(both["business_notes"], "每100mL含273kJ")
+        self.assertEqual((both["agy_date"], both["codex_date"]), ("2026-12-29", "2026-12-30"))
+
+        agy_only = lookup.parse_audit_tag("纯备注 [AGY已核 2026-12-30 | Codex未核]", today=ref)
+        self.assertEqual(agy_only["status"], "agy_only")
+        self.assertTrue(agy_only["agy_verified"])
+        self.assertFalse(agy_only["codex_verified"])
+
+        unver = lookup.parse_audit_tag("含普通[中括号]说明", today=ref)
+        self.assertEqual(unver["status"], "unverified")
+        self.assertEqual(unver["business_notes"], "含普通[中括号]说明")
+
+        # Invalid tags must NEVER be treated as verified
+        for bad_notes in (
+            "备注 [AGY已核 2026-02-30 | Codex已核 2026-12-30]",  # invalid calendar date
+            "备注 [AGY已核 2027-01-01 | Codex已核 2026-12-30]",  # future date
+            "备注 [AGY已核 2026-12-30 | Codex已核 2027-01-01]",  # future codex date
+            "备注 [AGY已核 2026-12-29 | Codex已核 2026-12-29] 后置文字",  # non-trailing
+            "备注 [AGY已核 2026-12-29 | Codex未核] [AGY已核 2026-12-30 | Codex已核 2026-12-30]",  # duplicate
+            "备注  [AGY已核 2026-12-30 | Codex已核 2026-12-30]",  # double space
+            "备注 AGY已核 2026-12-30",  # partial / malformed
+        ):
+            with self.subTest(bad_notes=bad_notes):
+                parsed = lookup.parse_audit_tag(bad_notes, today=ref)
+                self.assertEqual(parsed["status"], "invalid_tag")
+                self.assertFalse(parsed["valid"])
+
+        # lookup --add-personal preserves tag on alias-only / identical update, clears on substantive edit
+        custom_foods = self.root / "audit_foods_lookup.csv"
+        tag = "[AGY已核 2026-12-28 | Codex已核 2026-12-28]"
+        self.write(
+            custom_foods,
+            common.MY_FOODS_HEADERS,
+            [
+                {
+                    "name": "山姆牛奶测试",
+                    "aliases": "山姆牛奶",
+                    "default_serving_g": "200.0",
+                    "calories_kcal": "65.2",
+                    "protein_g": "3.4",
+                    "fat_g": "3.6",
+                    "carbs_g": "4.8",
+                    "fiber_g": "0.0",
+                    "source": "label_photo",
+                    "notes": f"每100mL能量273kJ {tag}",
+                }
+            ],
+        )
+        with patch.object(lookup, "MY_FOODS_PATH", custom_foods), \
+             patch.object(lookup, "now_beijing", return_value=datetime(2026, 12, 30, 12, 0, tzinfo=common.BEIJING_TZ)):
+            # Alias-only change preserves tag even if caller passes notes without tag
+            code, out, err = self.invoke(
+                lookup,
+                [
+                    "--add-personal",
+                    "--name", "山姆牛奶测试",
+                    "--aliases", "山姆牛奶|无乳糖牛奶",
+                    "--default-serving", "200",
+                    "--kcal", "65.2", "--protein", "3.4", "--fat", "3.6", "--carbs", "4.8", "--fiber", "0",
+                    "--source", "label_photo",
+                    "--notes", "每100mL能量273kJ",
+                ],
+            )
+            self.assertEqual(code, 0, err)
+            res = json.loads(out)
+            self.assertEqual(res["audit_tag_action"], "preserved")
+            self.assertTrue(res["food"]["notes"].endswith(tag))
+
+            # Nutrition change clears old tag even if caller accidentally copied the old tag into --notes
+            code2, out2, err2 = self.invoke(
+                lookup,
+                [
+                    "--add-personal",
+                    "--name", "山姆牛奶测试",
+                    "--aliases", "山姆牛奶|无乳糖牛奶",
+                    "--default-serving", "200",
+                    "--kcal", "68.0", "--protein", "3.4", "--fat", "3.6", "--carbs", "4.8", "--fiber", "0",
+                    "--source", "label_photo",
+                    "--notes", f"每100mL能量284kJ {tag}",
+                ],
+            )
+            self.assertEqual(code2, 0, err2)
+            res2 = json.loads(out2)
+            self.assertEqual(res2["audit_tag_action"], "cleared")
+            self.assertEqual(res2["food"]["notes"], "每100mL能量284kJ")
+
+    def test_archive_media_file_level_privacy_and_omitempty(self):
+        # Go omitempty omits `shared` and `trashed` when false; single-owner permissions still pass
+        omitted_info = {
+            "id": "f_ok",
+            "name": "2026-12-30_1200_label_0123456789abcdef.jpg",
+            "mimeType": "image/jpeg",
+            "parents": ["m_ok"],
+            "owners": [{"me": True, "permissionId": "owner_perm_1"}],
+            "permissions": [{"id": "owner_perm_1", "role": "owner", "type": "user"}],
+        }
+        with patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(
+                 archive_media.subprocess,
+                 "run",
+                 return_value=subprocess.CompletedProcess(["gdrive"], 0, json.dumps(omitted_info), ""),
+             ):
+            info = archive_media.verify_private_drive_item(
+                "f_ok",
+                expect_folder=False,
+                expected_name=omitted_info["name"],
+                expected_parent="m_ok",
+                allowed_mime_prefixes=("image/",),
+                timeout=5.0,
+                deadline=None,
+            )
+        self.assertEqual(info["id"], "f_ok")
+
+        # Malformed string "true", shared=True, trashed=True, Google Doc, shortcut, wrong parent all rejected
+        bad_cases = [
+            ({**omitted_info, "shared": "true"}, "FILE_NOT_PRIVATE"),
+            ({**omitted_info, "trashed": "true"}, "FILE_TRASHED"),
+            ({**omitted_info, "shared": None}, "FILE_NOT_PRIVATE"),
+            ({**omitted_info, "mimeType": "application/vnd.google-apps.shortcut"}, "INVALID_FILE"),
+            ({**omitted_info, "mimeType": "application/pdf"}, "INVALID_FILE"),
+            ({**omitted_info, "parents": ["other_month"]}, "INVALID_FILE"),
+            (
+                {
+                    **omitted_info,
+                    "permissions": [
+                        {"id": "owner_perm_1", "role": "owner", "type": "user"},
+                        {"id": "reader_2", "role": "reader", "type": "anyone"},
+                    ],
+                },
+                "FILE_NOT_PRIVATE",
+            ),
+        ]
+        for payload, exp_code in bad_cases:
+            with self.subTest(exp_code=exp_code, payload=payload), \
+                 patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+                 patch.object(
+                     archive_media.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess(["gdrive"], 0, json.dumps(payload), ""),
+                 ):
+                with self.assertRaises(archive_media.ArchiveError) as ctx:
+                    archive_media.verify_private_drive_item(
+                        "f_ok",
+                        expect_folder=False,
+                        expected_name=omitted_info["name"],
+                        expected_parent="m_ok",
+                        allowed_mime_prefixes=("image/",),
+                        timeout=5.0,
+                        deadline=None,
+                    )
+                self.assertEqual(ctx.exception.code, exp_code)
+
+    def test_audit_foods_strict_csv_short_circuit_and_remote_fallback(self):
+        ref = date(2026, 12, 30)
+        hdr = ",".join(common.MY_FOODS_HEADERS)
+        # All double-verified -> short_circuit = True
+        ok_csv = (
+            f"{hdr}\n"
+            "蛋白粉,乳清,30.0,372.4,88.0,0.4,2.8,0.0,label_photo,"
+            "每100g能量1558kJ [AGY已核 2026-12-30 | Codex已核 2026-12-30]\n"
+        )
+        parsed = audit_foods.parse_foods_csv_strict(ok_csv, today=ref)
+        self.assertTrue(parsed["short_circuit"])
+        self.assertEqual(parsed["pending_count"], 0)
+
+        # AGY-only row enters queue with blinded notes stripped of audit suffix
+        catchup_csv = (
+            f"{hdr}\n"
+            "帕尼尼,鸡肉帕尼尼,130.0,225.4,14.6,6.9,21.5,1.2,web_official,"
+            "肯德基轻盈版 [AGY已核 2026-12-29 | Codex未核]\n"
+        )
+        p2 = audit_foods.parse_foods_csv_strict(catchup_csv, today=ref)
+        self.assertFalse(p2["short_circuit"])
+        self.assertEqual(p2["pending_items"][0]["audit_mode"], "codex_catchup")
+        self.assertEqual(p2["pending_items"][0]["blinded_row"]["notes"], "肯德基轻盈版")
+        self.assertNotIn("AGY已核", p2["pending_items"][0]["blinded_row"]["notes"])
+
+        # Strict CSV rejects blank numbers, bad headers, duplicates
+        for bad_csv, exp_code in (
+            ("", "CSV_EMPTY"),
+            ("name,kcal\na,1\n", "CSV_BAD_HEADERS"),
+            (f"{hdr}\n蛋白粉,,30,,88,0.4,2.8,0,label_photo,ok\n", "CSV_INVALID_NUMBER"),
+            (f"{hdr}\n蛋白粉,,30,100,10,0,10,0,label_photo,a\n蛋白粉,,30,100,10,0,10,0,label_photo,b\n", "CSV_DUPLICATE_NAME"),
+        ):
+            with self.subTest(exp_code=exp_code):
+                with self.assertRaises(audit_foods.AuditError) as ctx:
+                    audit_foods.parse_foods_csv_strict(bad_csv, today=ref)
+                self.assertEqual(ctx.exception.code, exp_code)
+
+        # Remote fetch falls back from Raw to Contents API, and fails closed when both fail
+        import base64 as _b64
+        encoded = _b64.b64encode(ok_csv.encode("utf-8")).decode("ascii")
+        api_json = json.dumps({"encoding": "base64", "content": encoded}).encode("utf-8")
+        with patch.object(
+            audit_foods,
+            "_http_get_bytes",
+            side_effect=[audit_foods.AuditError("HTTP_ERROR", "raw 502"), api_json],
+        ):
+            text, src = audit_foods.fetch_remote_my_foods_csv("BoyinZheng/diet-agent", "a" * 40)
+        self.assertEqual(src, "github_contents_api")
+        self.assertIn("蛋白粉", text)
+
+        with patch.object(
+            audit_foods,
+            "_http_get_bytes",
+            side_effect=[
+                audit_foods.AuditError("HTTP_ERROR", "raw 502"),
+                audit_foods.AuditError("HTTP_ERROR", "api 502"),
+            ],
+        ):
+            with self.assertRaises(audit_foods.AuditError) as fail_ctx:
+                audit_foods.fetch_remote_my_foods_csv("BoyinZheng/diet-agent", "a" * 40)
+            self.assertEqual(fail_ctx.exception.code, "REMOTE_FETCH_FAILED")
+
+    def test_audit_foods_fetch_photos_readonly_privacy_body_exclude_cap_and_cleanup(self):
+        # 1. Zero pending & tier2_cfcd-only never touch gdrive
+        with patch.object(audit_foods, "run_gdrive") as mocked_gd:
+            r0 = audit_foods.fetch_reference_photos({"pending_items": []})
+            r1 = audit_foods.fetch_reference_photos(
+                {"pending_items": [{"name": "生抽", "source": "tier2_cfcd", "row_number": 2}]}
+            )
+        self.assertEqual(r0["drive_status"], "skipped_no_pending")
+        self.assertEqual(r1["drive_status"], "skipped_no_visual_sources")
+        self.assertEqual(mocked_gd.call_count, 0)
+
+        # 2. Missing root folder returns root_not_found with ZERO mutate calls
+        snap = {
+            "snapshot_sha": "b" * 40,
+            "repo": "BoyinZheng/diet-agent",
+            "pending_items": [
+                {"name": "新蛋白粉", "source": "label_photo", "row_number": 2},
+                {"name": "新肥牛饭", "source": "personal", "row_number": 3},
+            ],
+        }
+        ts_map = {
+            "新蛋白粉": datetime(2026, 12, 31, 23, 30, tzinfo=common.BEIJING_TZ),  # crosses into 2027-01!
+            "新肥牛饭": datetime(2026, 12, 31, 12, 0, tzinfo=common.BEIJING_TZ),
+        }
+        calls: list[list[str]] = []
+
+        def fake_missing_root(args, **_kw):
+            calls.append(list(args))
+            return []
+
+        with patch.object(audit_foods, "_find_substantive_timestamps_local", return_value=ts_map), \
+             patch.object(audit_foods, "run_gdrive", side_effect=fake_missing_root), \
+             patch.object(archive_media, "run_gdrive", side_effect=fake_missing_root):
+            res_missing = audit_foods.fetch_reference_photos(snap)
+        self.assertEqual(res_missing["drive_status"], "root_not_found")
+        self.assertTrue(all(c[0] == "readonly" for c in calls))
+
+        # 3. Full flow: cross-month, body hard-excluded, cross-kind fallback, file privacy reject, SHA check, cleanup
+        label_bytes = b"\xff\xd8\xff\xe0" + b"real-label-image"
+        label_h16 = archive_media.hashlib.sha256(label_bytes).hexdigest()[:16]
+        meal_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00" + b"meal-box"
+        meal_h16 = archive_media.hashlib.sha256(meal_bytes).hexdigest()[:16]
+        shared_bytes = b"\xff\xd8\xff\xe0" + b"shared-label-should-skip"
+        shared_h16 = archive_media.hashlib.sha256(shared_bytes).hexdigest()[:16]
+        body_h16 = "abcdef0123456789"
+
+        root_info = self._private_folder_info("drv_root", "DietAgent")
+        m_dec = self._private_folder_info("drv_dec", "2026-12", parent="drv_root")
+        m_jan = self._private_folder_info("drv_jan", "2027-01", parent="drv_root")
+        f_label_info = {
+            "id": "drv_f_label",
+            "name": f"2027-01-01_0010_breakfast_{label_h16}.jpg",  # cross-month AND cross-kind dedupe!
+            "mimeType": "image/jpeg",
+            "parents": ["drv_jan"],
+            "owners": [{"me": True, "permissionId": "owner_perm_1"}],
+            "permissions": [{"id": "owner_perm_1", "role": "owner", "type": "user"}],
+        }
+        f_shared_info = {
+            "id": "drv_f_shared",
+            "name": f"2026-12-31_2320_label_{shared_h16}.jpg",
+            "mimeType": "image/jpeg",
+            "parents": ["drv_dec"],
+            "shared": True,
+            "owners": [{"me": True, "permissionId": "owner_perm_1"}],
+            "permissions": [{"id": "owner_perm_1", "role": "owner", "type": "user"}],
+        }
+        f_meal_info = {
+            "id": "drv_f_meal",
+            "name": f"2026-12-31_1215_lunch_{meal_h16}.png",
+            "mimeType": "image/png",
+            "parents": ["drv_dec"],
+            "owners": [{"me": True, "permissionId": "owner_perm_1"}],
+            "permissions": [{"id": "owner_perm_1", "role": "owner", "type": "user"}],
+        }
+        info_map = {
+            "drv_root": root_info,
+            "drv_dec": m_dec,
+            "drv_jan": m_jan,
+            "drv_f_label": f_label_info,
+            "drv_f_shared": f_shared_info,
+            "drv_f_meal": f_meal_info,
+        }
+        ls_map = {
+            "drv_dec": [
+                {"id": "drv_f_body", "name": f"2026-12-31_0800_body_{body_h16}.jpg", "mimeType": "image/jpeg"},
+                {"id": "drv_f_shared", "name": f_shared_info["name"], "mimeType": "image/jpeg"},
+                {"id": "drv_f_meal", "name": f_meal_info["name"], "mimeType": "image/png"},
+            ],
+            "drv_jan": [
+                {"id": "drv_f_label", "name": f_label_info["name"], "mimeType": "image/jpeg"},
+            ],
+        }
+        dl_bytes = {"drv_f_label": label_bytes, "drv_f_meal": meal_bytes}
+        inspected_ids: list[str] = []
+        downloaded_ids: list[str] = []
+
+        def fake_gd(args, **_kw):
+            self.assertEqual(args[0], "readonly")
+            if args[1] == "search":
+                name = args[args.index("--name-exact") + 1]
+                if name == "DietAgent":
+                    return [{"id": "drv_root", "name": "DietAgent", "mimeType": archive_media.FOLDER_MIME}]
+                if name == "2026-12":
+                    return [{"id": "drv_dec", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]
+                if name == "2027-01":
+                    return [{"id": "drv_jan", "name": "2027-01", "mimeType": archive_media.FOLDER_MIME}]
+                return []
+            if args[1] == "info":
+                inspected_ids.append(args[2])
+                return info_map[args[2]]
+            if args[1] == "ls":
+                return ls_map[args[2]]
+            raise AssertionError(f"unexpected gdrive args: {args}")
+
+        def fake_dl(fid, dest, **_kw):
+            downloaded_ids.append(fid)
+            dest.write_bytes(dl_bytes[fid])
+
+        with patch.object(audit_foods, "_find_substantive_timestamps_local", return_value=ts_map), \
+             patch.object(audit_foods, "run_gdrive", side_effect=fake_gd), \
+             patch.object(archive_media, "run_gdrive", side_effect=fake_gd), \
+             patch.object(audit_foods, "_download_drive_file_readonly", side_effect=fake_dl):
+            res = audit_foods.fetch_reference_photos(snap)
+
+        out_json = json.dumps(res, ensure_ascii=False)
+        self.assertNotIn("drv_root", out_json)
+        self.assertNotIn("drv_f_", out_json)
+        self.assertNotIn("drv_f_body", inspected_ids)
+        self.assertNotIn("drv_f_body", downloaded_ids)
+        self.assertNotIn("drv_f_shared", downloaded_ids)
+        self.assertEqual(res["downloaded_count"], 2)
+        self.assertEqual(len(res["skipped_candidates"]), 1)
+        self.assertEqual(res["skipped_candidates"][0]["error_code"], "FILE_NOT_PRIVATE")
+        td = Path(res["temp_dir"])
+        self.assertTrue(td.exists())
+        self.assertFalse(td.resolve().is_relative_to(ROOT.resolve()))
+
+        # Cleanup removes directory cleanly and refuses unsafe paths
+        clean_res = audit_foods.cleanup_temp_dir(td)
+        self.assertTrue(clean_res["ok"])
+        self.assertFalse(td.exists())
+        with self.assertRaises(audit_foods.AuditError):
+            audit_foods.cleanup_temp_dir(self.root)
+
+    def test_audit_foods_apply_cas_idempotency_local_ahead_and_push_conflict(self):
+        ref = date(2026, 12, 30)
+        foods_csv = self.root / "cas_foods.csv"
+        row_a = {
+            "name": "肯德基帕尼尼",
+            "aliases": "帕尼尼",
+            "default_serving_g": "130.0",
+            "calories_kcal": "225.4",
+            "protein_g": "14.6",
+            "fat_g": "6.9",
+            "carbs_g": "21.5",
+            "fiber_g": "1.2",
+            "source": "web_official",
+            "notes": "旧缓存口径",
+        }
+        row_b = {
+            "name": "山姆牛奶",
+            "aliases": "无乳糖牛奶",
+            "default_serving_g": "200.0",
+            "calories_kcal": "65.2",
+            "protein_g": "3.4",
+            "fat_g": "3.6",
+            "carbs_g": "4.8",
+            "fiber_g": "0.0",
+            "source": "label_photo",
+            "notes": "每100mL能量273kJ",
+        }
+        self.write(foods_csv, common.MY_FOODS_HEADERS, [row_a, row_b])
+
+        # Simulate stale expected_original for row_a (cloud already changed calories), fresh for row_b
+        stale_a = dict(row_a, calories_kcal="200.0")
+        payload = {
+            "decisions": [
+                {
+                    "name": "肯德基帕尼尼",
+                    "expected_original": stale_a,
+                    "updates": {"calories_kcal": 210.0},
+                    "agy_date": "2026-12-30",
+                    "codex_date": "2026-12-30",
+                },
+                {
+                    "name": "山姆牛奶",
+                    "expected_original": row_b,
+                    "updates": {},
+                    "agy_date": "2026-12-30",
+                    "codex_date": "2026-12-30",
+                },
+            ]
+        }
+        res = audit_foods.apply_confirmed_audit(payload, foods_path=foods_csv, skip_git_checks=True, today=ref)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["written"])
+        self.assertEqual(res["outcomes"][0]["status"], "conflict_changed_since_audit")
+        self.assertEqual(res["outcomes"][1]["status"], "applied")
+
+        after = read(foods_csv)
+        # row_a untouched; row_b got dual tag without altering numeric fields
+        self.assertEqual(after[0]["calories_kcal"], "225.4")
+        self.assertEqual(after[1]["notes"], "每100mL能量273kJ [AGY已核 2026-12-30 | Codex已核 2026-12-30]")
+
+        # Re-applying row_b is idempotent
+        res_idem = audit_foods.apply_confirmed_audit(
+            {"decisions": [payload["decisions"][1]]},
+            foods_path=foods_csv,
+            skip_git_checks=True,
+            today=ref,
+        )
+        self.assertTrue(res_idem["ok"])
+        self.assertFalse(res_idem["written"])
+        self.assertEqual(res_idem["outcomes"][0]["status"], "idempotent_skipped")
+
+        # Real temp Git repo test: local ahead commits MUST abort; concurrent unrelated push re-verifies & succeeds
+        bare = self.root / "origin.git"
+        work1 = self.root / "work1"
+        work2 = self.root / "work2"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(work1)], check=True, capture_output=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+            subprocess.run(["git", "-C", str(work1), "config", k, v], check=True, capture_output=True)
+        w1_csv = work1 / "data" / "my_foods.csv"
+        self.write(w1_csv, common.MY_FOODS_HEADERS, [row_a, row_b])
+        subprocess.run(["git", "-C", str(work1), "add", "data/my_foods.csv"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work1), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work1), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        # Create an unrelated local unpushed commit -> apply MUST abort with LOCAL_AHEAD_COMMITS
+        (work1 / "notes.txt").write_text("unpushed local work", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work1), "add", "notes.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work1), "commit", "-m", "local ahead"], check=True, capture_output=True)
+        with self.assertRaises(audit_foods.AuditError) as ahead_ctx:
+            audit_foods.apply_confirmed_audit(
+                {"decisions": [payload["decisions"][1]]},
+                foods_path=w1_csv,
+                push=True,
+                today=ref,
+                cwd=work1,
+            )
+        self.assertEqual(ahead_ctx.exception.code, "LOCAL_AHEAD_COMMITS")
+
+        # Clean clone work2 + concurrent push to row_a from work1 after resetting work1 -> push conflict re-CAS succeeds for row_b
+        subprocess.run(["git", "-C", str(work1), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(work2)], check=True, capture_output=True)
+        for k, v in (("user.name", "Test2"), ("user.email", "t2@example.com")):
+            subprocess.run(["git", "-C", str(work2), "config", k, v], check=True, capture_output=True)
+        # Push an unrelated change to row_a from work1 right when work2 attempts its first push
+        row_a_updated = dict(row_a, notes="云端刚改了帕尼尼")
+        self.write(w1_csv, common.MY_FOODS_HEADERS, [row_a_updated, row_b])
+        subprocess.run(["git", "-C", str(work1), "add", "data/my_foods.csv"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work1), "commit", "-m", "cloud update row_a"], check=True, capture_output=True)
+
+        real_sub_run = audit_foods.subprocess.run
+        pushed_once = {"done": False}
+
+        def race_run(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd[:3] == ["git", "push", "origin"] and not pushed_once["done"]:
+                pushed_once["done"] = True
+                real_sub_run(["git", "-C", str(work1), "push", "origin", "main"], check=True, capture_output=True)
+            return real_sub_run(cmd, *a, **kw)
+
+        with patch.object(audit_foods.subprocess, "run", side_effect=race_run):
+            res_race = audit_foods.apply_confirmed_audit(
+                {"decisions": [payload["decisions"][1]]},
+                foods_path=work2 / "data" / "my_foods.csv",
+                push=True,
+                today=ref,
+                cwd=work2,
+            )
+        self.assertTrue(res_race["ok"])
+        self.assertTrue(res_race["pushed"])
+        self.assertTrue(res_race["retried_after_push_conflict"])
+        final_rows = read(work2 / "data" / "my_foods.csv")
+        self.assertEqual(final_rows[0]["notes"], "云端刚改了帕尼尼")
+        self.assertIn("[AGY已核 2026-12-30 | Codex已核 2026-12-30]", final_rows[1]["notes"])
 
 
 if __name__ == "__main__":
