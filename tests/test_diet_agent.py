@@ -7,7 +7,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".agents/skills/diet-logger/scripts"
 sys.path.insert(0, str(SCRIPTS))
-import archive_media, audit_foods, common, log_meal, log_workout, lookup, sync_body_metrics, weekly_review
+import archive_media, audit_foods, common, log_meal, log_workout, lookup, publish, sync_body_metrics, weekly_review
 
 DAY = "2026-12-28"
 
@@ -912,7 +912,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, env_clean, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=fake_run):
-            code, out, err = self.invoke(archive_media, ["--items-json", json.dumps(items)])
+            code, out, err = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--items-json", json.dumps(items)]
+            )
         self.assertEqual(code, 1, err)
         res = json.loads(out)
         self.assertFalse(res["ok"])
@@ -975,7 +977,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, env_clean, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=fake_run):
-            code2, out2, err2 = self.invoke(archive_media, ["--items-json", json.dumps(items2)])
+            code2, out2, err2 = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--items-json", json.dumps(items2)]
+            )
         self.assertEqual(code2, 0, err2)
         res2 = json.loads(out2)
         self.assertEqual(res2["summary"]["duplicate_skipped"], 2)
@@ -1035,7 +1039,9 @@ class DietAgentTests(unittest.TestCase):
                      "run",
                      return_value=subprocess.CompletedProcess(["gdrive"], 0, json.dumps(bad_info), ""),
                  ) as mocked:
-                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+                code, out, _ = self.invoke(
+                    archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img)]
+                )
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(out)["results"][0]["error_code"], expected_code)
             self.assertEqual(mocked.call_count, 1)
@@ -1053,7 +1059,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=wrong_parent_seq) as mocked:
-            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+            code, out, _ = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img)]
+            )
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["results"][0]["error_code"], "INVALID_FOLDER")
         self.assertEqual(mocked.call_count, 3)
@@ -1068,7 +1076,9 @@ class DietAgentTests(unittest.TestCase):
                      "run",
                      return_value=subprocess.CompletedProcess(["gdrive"], 0, raw_bad, ""),
                  ) as mocked:
-                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+                code, out, _ = self.invoke(
+                    archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img)]
+                )
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(out)["results"][0]["error_code"], "INVALID_RESPONSE")
             self.assertEqual(mocked.call_count, 1)
@@ -1087,7 +1097,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=conc_seq) as mocked:
-            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+            code, out, _ = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img)]
+            )
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["results"][0]["error_code"], "DUPLICATE_FOLDER")
         self.assertEqual(mocked.call_count, 4)
@@ -1108,7 +1120,20 @@ class DietAgentTests(unittest.TestCase):
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=timeout_seq) as mocked:
             code, out, _ = self.invoke(
-                archive_media, ["--kind", "dinner", "--timeout", "5", "--budget", "15", str(img), str(img)]
+                archive_media,
+                [
+                    "--strict-privacy",
+                    "--dedupe",
+                    "--no-cache",
+                    "--kind",
+                    "dinner",
+                    "--timeout",
+                    "5",
+                    "--budget",
+                    "15",
+                    str(img),
+                    str(img),
+                ],
             )
         self.assertEqual(code, 1)
         res = json.loads(out)
@@ -1129,7 +1154,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=rate_seq) as mocked:
-            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img), str(img2)])
+            code, out, _ = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img), str(img2)]
+            )
         self.assertEqual(code, 1)
         self.assertNotIn("SECRET_FOLDER_XYZ", out)
         self.assertNotIn("drive.google.com", out)
@@ -1155,7 +1182,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=plain_seq):
-            code, out, err = self.invoke(archive_media, ["--kind", "dinner", str(img), str(img2)])
+            code, out, err = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img), str(img2)]
+            )
         self.assertEqual(code, 1, err)
         res_plain = json.loads(out)
         self.assertEqual(res_plain["results"][0]["status"], "uploaded")
@@ -1215,7 +1244,9 @@ class DietAgentTests(unittest.TestCase):
                      "run",
                      return_value=subprocess.CompletedProcess(["gdrive"], 0, json.dumps(info), ""),
                  ) as mocked:
-                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+                code, out, _ = self.invoke(
+                    archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img1)]
+                )
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(out)["results"][0]["error_code"], expected_code)
             self.assertEqual(mocked.call_count, 1)
@@ -1233,7 +1264,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=fallback_ok_seq):
-            code, out, err = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+            code, out, err = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img1)]
+            )
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["summary"]["uploaded"], 1)
 
@@ -1249,7 +1282,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=fallback_shared_seq) as mocked:
-            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+            code, out, _ = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img1)]
+            )
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["results"][0]["error_code"], "FOLDER_NOT_PRIVATE")
         self.assertEqual(mocked.call_count, 2)
@@ -1266,7 +1301,9 @@ class DietAgentTests(unittest.TestCase):
                  patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
                  patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
                  patch.object(archive_media.subprocess, "run", side_effect=ls_seq) as mocked:
-                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+                code, out, _ = self.invoke(
+                    archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img1)]
+                )
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(out)["results"][0]["error_code"], "INVALID_RESPONSE")
             self.assertEqual(mocked.call_count, 4)
@@ -1281,7 +1318,9 @@ class DietAgentTests(unittest.TestCase):
         with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=mismatch_seq) as mocked:
-            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+            code, out, _ = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img1)]
+            )
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["results"][0]["error_code"], "DUPLICATE_FOLDER")
         self.assertEqual(mocked.call_count, 4)
@@ -1305,7 +1344,10 @@ class DietAgentTests(unittest.TestCase):
                  patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
                  patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
                  patch.object(archive_media.subprocess, "run", side_effect=seq) as mocked:
-                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", *[str(p) for p in paths]])
+                code, out, _ = self.invoke(
+                    archive_media,
+                    ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", *[str(p) for p in paths]],
+                )
             self.assertEqual(code, 1)
             res = json.loads(out)
             self.assertEqual([r["status"] for r in res["results"]], statuses)
@@ -1335,7 +1377,9 @@ class DietAgentTests(unittest.TestCase):
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.tempfile, "mkdtemp", side_effect=flaky_mkdtemp), \
              patch.object(archive_media.subprocess, "run", side_effect=stage_seq):
-            code, out, err = self.invoke(archive_media, ["--kind", "dinner", str(img1), str(img2), str(img3)])
+            code, out, err = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img1), str(img2), str(img3)]
+            )
         self.assertEqual(code, 1, err)
         res_stage = json.loads(out)
         self.assertEqual(res_stage["summary"], {"total": 3, "uploaded": 2, "duplicate_skipped": 0, "dry_run": 0, "unknown": 0, "failed": 1})
@@ -1363,7 +1407,9 @@ class DietAgentTests(unittest.TestCase):
              patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.shutil, "rmtree", side_effect=spy_rmtree), \
              patch.object(archive_media.subprocess, "run", side_effect=cleanup_seq):
-            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1), str(img2)])
+            code, out, _ = self.invoke(
+                archive_media, ["--strict-privacy", "--dedupe", "--no-cache", "--kind", "dinner", str(img1), str(img2)]
+            )
         self.assertEqual(code, 1)
         res_clean = json.loads(out)
         self.assertEqual([r["status"] for r in res_clean["results"]], ["uploaded", "unknown"])
@@ -2730,6 +2776,408 @@ class DietAgentTests(unittest.TestCase):
         self.assertTrue(res_post_to["ok"])
         self.assertTrue(res_post_to["pushed"])
         self.assertTrue(res_post_to["local_sync_deferred"])
+
+    def test_archive_media_fast_path_cache_404_recovery_and_env_isolation(self):
+        img1 = self.root / "meal1.jpg"
+        img2 = self.root / "meal2.jpg"
+        img3 = self.root / "meal3.jpg"
+        img1.write_bytes(b"\xff\xd8\xff\xe0" + b"fast-meal-1")
+        img2.write_bytes(b"\xff\xd8\xff\xe0" + b"fast-meal-2")
+        img3.write_bytes(b"\xff\xd8\xff\xe0" + b"fast-meal-3")
+        cache_file = self.root / "private_cache" / "drive_cache.json"
+        env_base = {
+            k: v
+            for k, v in archive_media.os.environ.items()
+            if k not in ("DIET_DRIVE_ROOT_ID", archive_media.CACHE_ENV_VAR)
+        }
+        env_cached = {**env_base, archive_media.CACHE_ENV_VAR: str(cache_file)}
+
+        # 1. Cold start (no env root ID, empty cache): strictly 3 gdrive calls (search root -> search month -> upload)
+        calls: list[list[str]] = []
+        cold_seq = [
+            subprocess.CompletedProcess(
+                ["gdrive"], 0, json.dumps([{"id": "r_auto", "name": "DietAgent", "mimeType": archive_media.FOLDER_MIME}]), ""
+            ),
+            subprocess.CompletedProcess(
+                ["gdrive"], 0, json.dumps([{"id": "m_dec", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
+            ),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f1"}), ""),
+        ]
+
+        def run_seq(seq):
+            it = iter(seq)
+            def _fn(cmd, **_kw):
+                calls.append(cmd[1:])
+                res = next(it)
+                if isinstance(res, BaseException):
+                    raise res
+                return res
+            return _fn
+
+        with patch.dict(archive_media.os.environ, env_cached, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=run_seq(cold_seq)):
+            code, out, err = self.invoke(
+                archive_media, ["--kind", "lunch", "--date", "2026-12-30", "--time", "12:00", str(img1)]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][:2], ["readonly", "search"])
+        self.assertEqual(calls[1][:2], ["readonly", "search"])
+        self.assertEqual(calls[2][:2], ["mutate", "upload"])
+        self.assertTrue(cache_file.exists())
+        self.assertNotIn("r_auto", out)
+        self.assertNotIn("m_dec", out)
+
+        # 2. Warm cache hit for NEW image in same month: strictly 1 gdrive call (upload only!)
+        calls.clear()
+        with patch.dict(archive_media.os.environ, env_cached, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(
+                 archive_media.subprocess,
+                 "run",
+                 side_effect=run_seq([subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f2"}), "")]),
+             ):
+            code2, out2, err2 = self.invoke(
+                archive_media, ["--kind", "dinner", "--date", "2026-12-30", "--time", "18:30", str(img2)]
+            )
+        self.assertEqual(code2, 0, err2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["mutate", "upload"])
+        self.assertEqual(calls[0][calls[0].index("--parent") + 1], "m_dec")
+        self.assertEqual(json.loads(out2)["summary"]["uploaded"], 1)
+
+        # 3. Same image re-submitted: hits local hash cache -> 0 gdrive calls!
+        calls.clear()
+        with patch.dict(archive_media.os.environ, env_cached, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run") as mocked_zero:
+            code3, out3, err3 = self.invoke(
+                archive_media, ["--kind", "lunch", "--date", "2026-12-30", "--time", "12:10", str(img1)]
+            )
+        self.assertEqual(code3, 0, err3)
+        self.assertEqual(mocked_zero.call_count, 0)
+        self.assertEqual(json.loads(out3)["summary"]["duplicate_skipped"], 1)
+
+        # 4. Explicit DIET_DRIVE_ROOT_ID isolates cache bucket & skips root search (2 calls cold: search month + upload)
+        calls.clear()
+        env_explicit = {**env_cached, "DIET_DRIVE_ROOT_ID": "r_custom_env"}
+        env_seq = [
+            subprocess.CompletedProcess(
+                ["gdrive"], 0, json.dumps([{"id": "m_env_dec", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
+            ),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f_env1"}), ""),
+        ]
+        with patch.dict(archive_media.os.environ, env_explicit, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=run_seq(env_seq)):
+            code4, out4, err4 = self.invoke(
+                archive_media, ["--kind", "lunch", "--date", "2026-12-30", "--time", "12:00", str(img1)]
+            )
+        self.assertEqual(code4, 0, err4)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][calls[0].index("--parent-id") + 1], "r_custom_env")
+        self.assertEqual(calls[1][calls[1].index("--parent") + 1], "m_env_dec")
+
+        # 5. Stale cached month_id returning 404 on upload clears stale cache, re-searches once, and succeeds
+        calls.clear()
+        stale_seq = [
+            subprocess.CompletedProcess(["gdrive"], 1, "", "googleapi: Error 404: File not found: m_dec"),
+            subprocess.CompletedProcess(
+                ["gdrive"], 0, json.dumps([{"id": "m_dec_new", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
+            ),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f3"}), ""),
+        ]
+        with patch.dict(archive_media.os.environ, env_cached, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=run_seq(stale_seq)):
+            code5, out5, err5 = self.invoke(
+                archive_media, ["--kind", "snack", "--date", "2026-12-30", "--time", "15:00", str(img3)]
+            )
+        self.assertEqual(code5, 0, err5)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2][calls[2].index("--parent") + 1], "m_dec_new")
+        self.assertEqual(json.loads(out5)["summary"]["uploaded"], 1)
+
+        # 5b. Hash cache is bound to month_id: after 404 moved month_id to m_dec_new, img1 is NOT falsely skipped
+        calls.clear()
+        with patch.dict(archive_media.os.environ, env_cached, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(
+                 archive_media.subprocess,
+                 "run",
+                 side_effect=run_seq([subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f1_reup"}), "")]),
+             ):
+            code5b, out5b, err5b = self.invoke(
+                archive_media, ["--kind", "lunch", "--date", "2026-12-30", "--time", "12:00", str(img1)]
+            )
+        self.assertEqual(code5b, 0, err5b)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(out5b)["summary"]["uploaded"], 1)
+
+        # 5c. Hash cache expires after HASH_CACHE_TTL_SEC (24h)
+        calls.clear()
+        future_ts = time.time() + archive_media.HASH_CACHE_TTL_SEC + 60
+        with patch.dict(archive_media.os.environ, env_cached, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.time, "time", return_value=future_ts), \
+             patch.object(
+                 archive_media.subprocess,
+                 "run",
+                 side_effect=run_seq([subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f1_exp"}), "")]),
+             ):
+            code5c, out5c, err5c = self.invoke(
+                archive_media, ["--kind", "lunch", "--date", "2026-12-30", "--time", "12:00", str(img1)]
+            )
+        self.assertEqual(code5c, 0, err5c)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(out5c)["summary"]["uploaded"], 1)
+
+        # 6. Upload timeout with cache enabled STILL marks unknown and NEVER retries
+        img4 = self.root / "meal4.jpg"
+        img4.write_bytes(b"\xff\xd8\xff\xe0" + b"timeout-meal-4")
+        calls.clear()
+        with patch.dict(archive_media.os.environ, env_cached, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(
+                 archive_media.subprocess,
+                 "run",
+                 side_effect=run_seq([subprocess.TimeoutExpired(["gdrive", "mutate", "upload"], 5)]),
+             ):
+            code6, out6, _ = self.invoke(
+                archive_media, ["--kind", "snack", "--date", "2026-12-30", "--time", "16:00", str(img4)]
+            )
+        self.assertEqual(code6, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(out6)["results"][0]["error_code"], "UPLOAD_TIMEOUT_UNKNOWN")
+
+        # 7. Cache path inside Git repo is ignored safely (never written inside repo)
+        in_repo_cache = ROOT / ".tmp_cache_forbidden.json"
+        with patch.dict(archive_media.os.environ, {**env_base, archive_media.CACHE_ENV_VAR: str(in_repo_cache)}, clear=True):
+            self.assertIsNone(archive_media._default_cache_path())
+        self.assertFalse(in_repo_cache.exists())
+
+    def test_publish_whitelist_privacy_concurrent_archive_and_rebase_retry(self):
+        # Create an isolated bare remote + working clone for real Git tests
+        remote = self.root / "origin.git"
+        work = self.root / "work"
+        subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(remote)], check=True)
+        (work / "data/meals").mkdir(parents=True)
+        meal_file = work / "data/meals/2026-12.csv"
+        meal_file.write_text("date,food_name\n2026-12-30,rice\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        # 1. Rejects non-whitelist path
+        with self.assertRaisesRegex(ValueError, "白名单"):
+            publish.publish(files=["AGENTS.md"], message="bad", archive_specs=[], cwd=work)
+
+        # 2. Rejects untracked image file in working tree before staging/committing
+        bad_img = work / "leak.jpg"
+        bad_img.write_bytes(b"\xff\xd8\xff\xe0leak")
+        meal_file.write_text("date,food_name\n2026-12-30,rice\n2026-12-30,beef\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "图片或敏感文件"):
+            publish.publish(files=["data/meals/2026-12.csv"], message="log(meal): beef", archive_specs=[], cwd=work)
+        bad_img.unlink()
+
+        # 3. Scoped commit + concurrent push & non-blocking archive failure -> overall ok=True, git.ok=True, archive.ok=False
+        photo = self.root / "lunch.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xe0photo")
+        with patch.object(
+            publish.archive_media,
+            "archive_items",
+            return_value={"ok": False, "summary": {"total": 1, "failed": 1}, "results": [{"status": "failed"}]},
+        ):
+            res = publish.publish(
+                files=["data/meals/2026-12.csv"],
+                message="log(meal): beef",
+                archive_specs=[{"path": str(photo), "kind": "lunch", "date": "2026-12-30", "time": "12:00"}],
+                cwd=work,
+            )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["git"]["ok"])
+        self.assertTrue(res["git"]["pushed"])
+        self.assertFalse(res["archive"]["ok"])
+        self.assertIn("reminder", res["archive"])
+
+        # 4. Non-fast-forward remote advance triggers ONE pull --rebase + retry push
+        other = self.root / "other"
+        subprocess.run(["git", "clone", str(remote), str(other)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other), "config", "user.name", "Other"], check=True)
+        subprocess.run(["git", "-C", str(other), "config", "user.email", "other@example.com"], check=True)
+        (other / "data/supplements.csv").write_text("date,creatine_g,note\n2026-12-30,5.0,ok\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(other), "add", "data/supplements.csv"], check=True)
+        subprocess.run(["git", "-C", str(other), "commit", "-m", "remote creatine"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other), "push", "origin", "main"], check=True, capture_output=True)
+
+        meal_file.write_text("date,food_name\n2026-12-30,rice\n2026-12-30,beef\n2026-12-30,egg\n", encoding="utf-8")
+        res_rb = publish.publish(
+            files=["data/meals/2026-12.csv"],
+            message="log(meal): egg",
+            archive_specs=[],
+            cwd=work,
+        )
+        self.assertTrue(res_rb["ok"])
+        self.assertTrue(res_rb["git"]["pushed"])
+        self.assertTrue(res_rb["git"]["rebased"])
+
+        # 5. Ahead-commits guard blocks silently pushing extra prior local commits
+        (work / "data/supplements.csv").write_text("date,creatine_g,note\n2026-12-30,5.0,edit\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "data/supplements.csv"], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "unpushed"], check=True, capture_output=True)
+        meal_file.write_text("date,food_name\n2026-12-30,rice\n2026-12-30,beef\n2026-12-30,egg\n2026-12-30,milk\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "未推送提交"):
+            publish.publish(files=["data/meals/2026-12.csv"], message="log(meal): milk", archive_specs=[], cwd=work)
+
+        # 5b. Ahead check failure (e.g. broken origin/main ref) fails closed instead of silently proceeding
+        real_run_git = publish._run_git
+        def fail_ahead_git(args, **kw):
+            if args[:2] == ["rev-list", "--count"]:
+                return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: bad revision 'origin/main..HEAD'")
+            return real_run_git(args, **kw)
+        with patch.object(publish, "_run_git", side_effect=fail_ahead_git):
+            with self.assertRaisesRegex(RuntimeError, "无法核对"):
+                publish.publish(files=["data/meals/2026-12.csv"], message="log(meal): milk", archive_specs=[], cwd=work)
+
+        # 5c. Push timeout in concurrent mode preserves archive result in JSON and marks push unknown
+        subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, capture_output=True)
+        meal_file.write_text("date,food_name\n2026-12-30,rice\n2026-12-30,beef\n2026-12-30,egg\n2026-12-30,milk\n", encoding="utf-8")
+        def timeout_on_push(args, **kw):
+            if args and args[0] == "push":
+                raise subprocess.TimeoutExpired(["git", *args], 30)
+            return real_run_git(args, **kw)
+        with patch.object(publish, "_run_git", side_effect=timeout_on_push):
+            res_to = publish.publish(
+                files=["data/meals/2026-12.csv"],
+                message="log(meal): milk",
+                archive_specs=[{"path": str(photo), "kind": "lunch", "date": "2026-12-30", "time": "12:00"}],
+                dry_run_archive=True,
+                cwd=work,
+            )
+        self.assertFalse(res_to["ok"])
+        self.assertFalse(res_to["git"]["ok"])
+        self.assertEqual(res_to["git"]["error_code"], "PUSH_TIMEOUT_UNKNOWN")
+        self.assertEqual(res_to["git"]["status"], "unknown")
+        self.assertTrue(res_to["archive"]["ok"])
+        self.assertEqual(res_to["archive"]["summary"]["dry_run"], 1)
+
+        # 6. Hard push error (e.g. auth/403) does NOT trigger pull --rebase
+        called_cmds: list[list[str]] = []
+        def fake_git_auth_err(args, **_kw):
+            called_cmds.append(args)
+            return subprocess.CompletedProcess(["git", *args], 1, "", "remote: Permission denied (error 403)")
+        with patch.object(publish, "_run_git", side_effect=fake_git_auth_err):
+            push_err = publish._push_with_rebase_retry(cwd=work, dry_run_push=False, no_push=False)
+        self.assertFalse(push_err["ok"])
+        self.assertEqual(len(called_cmds), 1)
+        self.assertEqual(called_cmds[0][0], "push")
+
+        # 7. Archive-only mode (no --files) skips git cleanly
+        res_arch_only = publish.publish(
+            files=[],
+            message="",
+            archive_specs=[{"path": str(photo), "kind": "lunch", "date": "2026-12-30", "time": "12:00"}],
+            dry_run_archive=True,
+            cwd=work,
+        )
+        self.assertTrue(res_arch_only["ok"])
+        self.assertNotIn("git", res_arch_only)
+        self.assertEqual(res_arch_only["archive"]["summary"]["dry_run"], 1)
+
+    def test_compact_outputs_date_aliases_and_new_synonyms(self):
+        # 1. Beijing date aliases (including cross-midnight UTC vs UTC+8: 17:30Z == next day 01:30+08:00)
+        bj_early = datetime(2026, 12, 31, 1, 30, tzinfo=common.BEIJING_TZ)
+        with patch.object(common, "now_beijing", return_value=bj_early):
+            self.assertEqual(common.parse_flexible_date("today"), "2026-12-31")
+            self.assertEqual(common.parse_flexible_date("今天"), "2026-12-31")
+            self.assertEqual(common.parse_flexible_date("yesterday"), "2026-12-30")
+            self.assertEqual(common.parse_flexible_date("昨天"), "2026-12-30")
+
+        # 2. lookup.py defaults to limit=2, compact single-line JSON, and hits new synonyms accurately
+        expected_hits = {
+            "青椒": "辣椒（青、尖）",
+            "五花肉": "猪肉（奶脯）［软五花，猪夹心］",
+            "煎蛋": "荷包蛋（油煎）",
+            "水煮蛋": "鸡蛋（煮）",
+            "蒜片": "大蒜（白皮，鲜）［蒜头］",
+            "青菜": "小白菜［青菜］",
+        }
+        code, out, err = self.invoke(lookup, list(expected_hits.keys()))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip().count("\n"), 0)
+        parsed = json.loads(out)
+        self.assertIn("today", parsed)
+        self.assertRegex(parsed["today"]["date"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertRegex(parsed["today"]["time"], r"^\d{2}:\d{2}$")
+        self.assertRegex(parsed["today"]["meal_file"], r"^data/meals/\d{4}-\d{2}\.csv$")
+        self.assertIn("creatine_g", parsed["today"])
+        for row in parsed["results"]:
+            self.assertLessEqual(len(row["tier2_cfcd"]), 2)
+            self.assertEqual(row["tier2_cfcd"][0]["name"], expected_hits[row["query"]])
+
+        # 3. log_meal.py & log_workout.py write CLIs omit history entries by default, while --show-date / --include-entries keep them
+        item = {
+            "food_name": "白米饭(熟重)",
+            "grams": 200,
+            "kcal_100g": 118,
+            "protein_100g": 2.6,
+            "fat_100g": 0.3,
+            "carbs_100g": 26.2,
+            "fiber_100g": 0.2,
+            "source_tier": "tier2_cfcd",
+        }
+        item2 = {
+            "food_name": "猪瘦肉",
+            "grams": 300,
+            "kcal_100g": 143,
+            "protein_100g": 20.3,
+            "fat_100g": 6.2,
+            "carbs_100g": 1.5,
+            "fiber_100g": 0.0,
+            "source_tier": "tier2_cfcd",
+        }
+        code_m, out_m, err_m = self.invoke(
+            log_meal, ["--date", DAY, "--time", "12:00", "--items-json", json.dumps([item, item2])]
+        )
+        self.assertEqual(code_m, 0, err_m)
+        self.assertEqual(out_m.strip().count("\n"), 0)
+        res_m = json.loads(out_m)
+        self.assertNotIn("entries", res_m["summary"])
+        self.assertEqual(res_m["summary"]["entry_count"], 2)
+        blocks = res_m["markdown_blocks"]
+        self.assertIn("### 🍱 本餐总览（午餐）", blocks["meal_header"])
+        self.assertIn("<summary>🥢 查看本餐拆解（2 项）</summary>", blocks["breakdown_details"])
+        # Sorted descending by calories (猪瘦肉 429 kcal before 白米饭 236 kcal) and redundant (熟重) stripped
+        self.assertLess(
+            blocks["breakdown_details"].index("**猪瘦肉**"),
+            blocks["breakdown_details"].index("**白米饭**"),
+        )
+        self.assertNotIn("(熟重)", blocks["breakdown_details"])
+        self.assertIn("| 纤维 g |", blocks["progress_table"])
+        self.assertIn("| 肌酸 g | 0.0 / 5.0 | 未打卡 |", blocks["progress_table"])
+        # Python helper still returns entries for compatibility
+        self.assertEqual(len(log_meal.get_day_summary(DAY)["entries"]), 2)
+        # --show-date keeps entries
+        code_s, out_s, _ = self.invoke(log_meal, ["--show-date", DAY])
+        self.assertEqual(code_s, 0)
+        self.assertEqual(len(json.loads(out_s)["summary"]["entries"]), 2)
+        # --include-entries keeps entries on write
+        code_i, out_i, _ = self.invoke(log_meal, ["--date", DAY, "--creatine", "5", "--include-entries"])
+        self.assertEqual(code_i, 0)
+        res_i = json.loads(out_i)
+        self.assertEqual(len(res_i["summary"]["entries"]), 2)
+        self.assertIn("| 肌酸 g | 5.0 / 5.0 | 已达标 |", res_i["markdown_blocks"]["progress_table"])
+        # log_workout.py write omits entries by default and includes training progress table
+        code_w, out_w, err_w = self.invoke(log_workout, ["--date", DAY, "--type", "push", "--sets", "12", "--intensity", "moderate"])
+        self.assertEqual(code_w, 0, err_w)
+        res_w = json.loads(out_w)
+        self.assertNotIn("entries", res_w["summary"])
+        self.assertIn("训练日 +", res_w["markdown_blocks"]["progress_table"])
 
 
 if __name__ == "__main__":

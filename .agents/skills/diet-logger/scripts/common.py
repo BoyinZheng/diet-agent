@@ -123,15 +123,25 @@ def today_beijing_str() -> str:
 
 
 def parse_flexible_date(raw: str | None) -> str:
-    """Parse common date strings (ISO, slash, Chinese format) into YYYY-MM-DD."""
+    """Parse common date strings (ISO, slash, Chinese format, today/yesterday) into YYYY-MM-DD."""
     if not raw or not raw.strip():
         return today_beijing_str()
     text = raw.strip()
+    lower = text.lower()
+    if lower in ("today", "今天"):
+        return today_beijing_str()
+    if lower in ("yesterday", "昨天"):
+        return (now_beijing().date() - timedelta(days=1)).isoformat()
     m = re.fullmatch(r"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})日?", text)
     if m:
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
         return date(y, mo, d).isoformat()
     raise ValueError(f"无法解析日期格式: {raw!r}，请使用 YYYY-MM-DD")
+
+
+def compact_json(payload: Any) -> str:
+    """Serialize JSON compactly to avoid tool-output truncation and context bloat."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def parse_flexible_float(raw: Any) -> float | None:

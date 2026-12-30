@@ -21,13 +21,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-from common import REPO_ROOT, now_beijing, parse_flexible_date, valid_number, validate_time
+from common import REPO_ROOT, compact_json, now_beijing, parse_flexible_date, valid_number, validate_time
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 GDRIVE_BIN = "gdrive"
 DEFAULT_ROOT_NAME = "DietAgent"
 DEFAULT_CALL_TIMEOUT_SEC = 10.0
-DEFAULT_BATCH_BUDGET_SEC = 15.0
+DEFAULT_BATCH_BUDGET_SEC = 20.0
+CACHE_VERSION = 2
+CACHE_ENV_VAR = "DIET_DRIVE_CACHE_PATH"
+HASH_CACHE_TTL_SEC = 24 * 3600
 
 VALID_KINDS = ("breakfast", "lunch", "dinner", "snack", "label", "body")
 
@@ -113,6 +116,13 @@ def _classify_error_text(raw_text: str, *, exit_code: int | None = None) -> Arch
         return ArchiveError("PERMISSION_DENIED", "Google Drive 权限受限，无法执行当前操作")
     if "unknown flag" in raw or "unknown command" in raw:
         return ArchiveError("CLI_USAGE_ERROR", "gdrive CLI 参数或子命令不兼容")
+    if (
+        "file not found" in raw
+        or "notfound" in raw
+        or "not found" in raw
+        or "error 404" in raw
+    ):
+        return ArchiveError("NOT_FOUND", "目标 Drive 目录不存在或已失效")
     if exit_code is not None:
         return ArchiveError("GDRIVE_ERROR", f"gdrive 执行失败（退出码 {exit_code}）")
     return ArchiveError("GDRIVE_ERROR", "gdrive 返回错误载荷")
@@ -379,6 +389,126 @@ def _extract_id_if_present(payload: Any) -> str | None:
     return None
 
 
+def _check_inline_folder_flags(row: dict[str, Any]) -> None:
+    if row.get("trashed") is True:
+        raise ArchiveError("FOLDER_TRASHED", "目标 Drive 目录位于回收站，已中止操作")
+    if row.get("shared") is True:
+        raise ArchiveError("FOLDER_NOT_PRIVATE", "目标 Drive 目录已共享，已中止操作以保护隐私")
+
+
+def _default_cache_path() -> Path | None:
+    override = os.environ.get(CACHE_ENV_VAR, "").strip()
+    if override:
+        candidate = Path(override)
+    elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        candidate = Path(os.environ["LOCALAPPDATA"]) / "diet-agent" / "drive_cache.json"
+    elif os.environ.get("XDG_CACHE_HOME"):
+        candidate = Path(os.environ["XDG_CACHE_HOME"]) / "diet-agent" / "drive_cache.json"
+    else:
+        candidate = Path.home() / ".cache" / "diet-agent" / "drive_cache.json"
+    try:
+        resolved = candidate.resolve()
+        repo = REPO_ROOT.resolve()
+        if resolved == repo or resolved.is_relative_to(repo):
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _empty_cache() -> dict[str, Any]:
+    return {"version": CACHE_VERSION, "roots": {}, "by_root_id": {}}
+
+
+def _load_cache(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.exists():
+        return _empty_cache()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            isinstance(raw, dict)
+            and raw.get("version") == CACHE_VERSION
+            and isinstance(raw.get("roots"), dict)
+            and isinstance(raw.get("by_root_id"), dict)
+        ):
+            return raw
+    except Exception:
+        pass
+    return _empty_cache()
+
+
+def _save_cache(path: Path | None, data: dict[str, Any]) -> None:
+    if path is None:
+        return
+    tmp_name: str | None = None
+    try:
+        _ensure_outside_repo(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(path.parent, 0o700)
+            except OSError:
+                pass
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".drive_cache.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_name = tmp.name
+            json.dump(data, tmp, ensure_ascii=False, separators=(",", ":"))
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+        tmp_name = None
+    except Exception:
+        pass
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+
+
+def _cache_bucket(cache_data: dict[str, Any], root_name: str, explicit_root_id: str) -> dict[str, Any]:
+    if explicit_root_id:
+        bucket = cache_data["by_root_id"].get(explicit_root_id)
+        if not isinstance(bucket, dict):
+            bucket = {"months": {}, "hashes_by_month_id": {}}
+            cache_data["by_root_id"][explicit_root_id] = bucket
+    else:
+        bucket = cache_data["roots"].get(root_name)
+        if not isinstance(bucket, dict):
+            bucket = {"root_id": "", "months": {}, "hashes_by_month_id": {}}
+            cache_data["roots"][root_name] = bucket
+    if not isinstance(bucket.get("months"), dict):
+        bucket["months"] = {}
+    if not isinstance(bucket.get("hashes_by_month_id"), dict):
+        bucket["hashes_by_month_id"] = {}
+    return bucket
+
+
+def _get_fresh_cached_hashes(bucket: dict[str, Any], month_id: str, now_ts: float) -> dict[str, str]:
+    entry = bucket["hashes_by_month_id"].get(month_id)
+    if not isinstance(entry, dict):
+        return {}
+    updated_at = entry.get("updated_at")
+    items = entry.get("items")
+    if not isinstance(updated_at, (int, float)) or not isinstance(items, dict):
+        return {}
+    if now_ts - float(updated_at) > HASH_CACHE_TTL_SEC:
+        bucket["hashes_by_month_id"].pop(month_id, None)
+        return {}
+    return {str(k): str(v) for k, v in items.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _put_cached_hashes(bucket: dict[str, Any], month_id: str, items: dict[str, str], now_ts: float) -> None:
+    bucket["hashes_by_month_id"][month_id] = {"updated_at": now_ts, "items": dict(items)}
+
+
 def _create_folder_and_verify(
     name: str,
     parent_id: str,
@@ -386,6 +516,7 @@ def _create_folder_and_verify(
     *,
     timeout: float,
     deadline: float | None,
+    strict_privacy: bool = False,
 ) -> str:
     cmd = ["mutate", "mkdir", name]
     if parent_id != "root":
@@ -394,7 +525,7 @@ def _create_folder_and_verify(
     created = run_gdrive(cmd, timeout=timeout, deadline=deadline, expect_json=False)
     created_id = _extract_id_if_present(created)
 
-    # Always re-query after mkdir to detect concurrent duplicate folder creation
+    # Always re-query once after mkdir to detect concurrent duplicate folder creation
     matches = _search_exact_folders(parent_id, name, timeout=timeout, deadline=deadline)
     if len(matches) > 1:
         raise ArchiveError("DUPLICATE_FOLDER", f"创建{label}后检测到 {len(matches)} 个同名目录，已中止归档防分裂")
@@ -404,13 +535,15 @@ def _create_folder_and_verify(
     if created_id and resolved_id != created_id:
         raise ArchiveError("DUPLICATE_FOLDER", f"创建{label}后的复查 ID 不一致，已中止归档防分裂")
 
-    verify_private_folder(
-        resolved_id,
-        expected_name=name,
-        expected_parent=None if parent_id == "root" else parent_id,
-        timeout=timeout,
-        deadline=deadline,
-    )
+    _check_inline_folder_flags(matches[0])
+    if strict_privacy:
+        verify_private_folder(
+            resolved_id,
+            expected_name=name,
+            expected_parent=None if parent_id == "root" else parent_id,
+            timeout=timeout,
+            deadline=deadline,
+        )
     return resolved_id
 
 
@@ -420,21 +553,27 @@ def resolve_root_folder(
     *,
     timeout: float,
     deadline: float | None,
+    strict_privacy: bool = False,
 ) -> str:
     if root_id:
-        verify_private_folder(root_id, expected_name=root_name, timeout=timeout, deadline=deadline)
+        if strict_privacy:
+            verify_private_folder(root_id, expected_name=root_name, timeout=timeout, deadline=deadline)
         return root_id
     matches = _search_exact_folders("root", root_name, timeout=timeout, deadline=deadline)
     if len(matches) == 1:
+        _check_inline_folder_flags(matches[0])
         fid = matches[0]["id"]
-        verify_private_folder(fid, expected_name=root_name, timeout=timeout, deadline=deadline)
+        if strict_privacy:
+            verify_private_folder(fid, expected_name=root_name, timeout=timeout, deadline=deadline)
         return fid
     if len(matches) > 1:
         raise ArchiveError(
             "DUPLICATE_FOLDER",
             f"Drive 根目录存在 {len(matches)} 个同名文件夹 {root_name!r}，已中止归档防分裂；请保留一个或设置 DIET_DRIVE_ROOT_ID",
         )
-    return _create_folder_and_verify(root_name, "root", f"根目录 {root_name}", timeout=timeout, deadline=deadline)
+    return _create_folder_and_verify(
+        root_name, "root", f"根目录 {root_name}", timeout=timeout, deadline=deadline, strict_privacy=strict_privacy
+    )
 
 
 def resolve_month_folder(
@@ -444,18 +583,23 @@ def resolve_month_folder(
     *,
     timeout: float,
     deadline: float | None,
+    strict_privacy: bool = False,
 ) -> str:
     if ym in cache:
         return cache[ym]
     matches = _search_exact_folders(root_id, ym, timeout=timeout, deadline=deadline)
     if len(matches) == 1:
+        _check_inline_folder_flags(matches[0])
         fid = matches[0]["id"]
-        verify_private_folder(fid, expected_name=ym, expected_parent=root_id, timeout=timeout, deadline=deadline)
+        if strict_privacy:
+            verify_private_folder(fid, expected_name=ym, expected_parent=root_id, timeout=timeout, deadline=deadline)
         cache[ym] = fid
         return fid
     if len(matches) > 1:
         raise ArchiveError("DUPLICATE_FOLDER", f"Drive 中存在 {len(matches)} 个同名月份文件夹 {ym!r}，已中止该月归档防分裂")
-    fid = _create_folder_and_verify(ym, root_id, f"月份目录 {ym}", timeout=timeout, deadline=deadline)
+    fid = _create_folder_and_verify(
+        ym, root_id, f"月份目录 {ym}", timeout=timeout, deadline=deadline, strict_privacy=strict_privacy
+    )
     cache[ym] = fid
     return fid
 
@@ -609,6 +753,9 @@ def archive_items(
     timeout: float = DEFAULT_CALL_TIMEOUT_SEC,
     budget: float = DEFAULT_BATCH_BUDGET_SEC,
     dry_run: bool = False,
+    dedupe: bool = False,
+    strict_privacy: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     if not specs:
         raise ValueError("至少需要提供 1 张待归档图片")
@@ -645,96 +792,221 @@ def archive_items(
             rec["status"] = "dry_run"
             rec["drive_path"] = f"{clean_root}/{rec['ym']}/{rec['target_name']}"
     elif valid_indices:
+        explicit_root_id = root_id.strip()
+        cache_enabled = bool(use_cache and not strict_privacy)
+        cache_path = _default_cache_path() if cache_enabled else None
+        cache_data = _load_cache(cache_path) if cache_path is not None else _empty_cache()
+        bucket = _cache_bucket(cache_data, clean_root, explicit_root_id)
+        cache_dirty = False
+
         resolved_root_id: str | None = None
+        root_from_cache = False
         root_err: ArchiveError | None = None
         try:
-            resolved_root_id = resolve_root_folder(clean_root, root_id.strip(), timeout=timeout, deadline=deadline)
+            if explicit_root_id:
+                resolved_root_id = resolve_root_folder(
+                    clean_root, explicit_root_id, timeout=timeout, deadline=deadline, strict_privacy=strict_privacy
+                )
+            elif cache_enabled and isinstance(bucket.get("root_id"), str) and bucket["root_id"].strip():
+                resolved_root_id = bucket["root_id"].strip()
+                root_from_cache = True
+            else:
+                resolved_root_id = resolve_root_folder(
+                    clean_root, "", timeout=timeout, deadline=deadline, strict_privacy=strict_privacy
+                )
+                if cache_enabled:
+                    bucket["root_id"] = resolved_root_id
+                    cache_dirty = True
         except ArchiveError as exc:
             root_err = exc
 
-        if root_err is not None or not resolved_root_id:
-            err = root_err or ArchiveError("INVALID_FOLDER", "无法定位 Drive 根目录")
-            for idx in valid_indices:
-                _fail_record(prepared[idx][0], err)
-        else:
-            month_cache: dict[str, str] = {}
-            month_hashes_cache: dict[str, dict[str, str]] = {}
-            month_errors: dict[str, ArchiveError] = {}
-            batch_seen_by_month: dict[str, dict[str, str]] = {}
-            unknown_by_month: dict[str, set[str]] = {}
-            batch_abort_err: ArchiveError | None = None
+        try:
+            if root_err is not None or not resolved_root_id:
+                err = root_err or ArchiveError("INVALID_FOLDER", "无法定位 Drive 根目录")
+                for idx in valid_indices:
+                    _fail_record(prepared[idx][0], err)
+            else:
+                month_cache: dict[str, str] = {}
+                month_from_cache: set[str] = set()
+                month_hashes_cache: dict[str, dict[str, str]] = {}
+                month_errors: dict[str, ArchiveError] = {}
+                batch_seen_by_month: dict[str, dict[str, str]] = {}
+                unknown_by_month: dict[str, set[str]] = {}
+                batch_abort_err: ArchiveError | None = None
 
-            for idx in valid_indices:
-                rec, data = prepared[idx]
-                assert data is not None
-                if batch_abort_err is not None:
-                    _fail_record(rec, batch_abort_err)
-                    continue
+                def _resolve_month_with_recovery(ym_key: str, *, force_refresh: bool = False) -> str:
+                    nonlocal resolved_root_id, root_from_cache, cache_dirty
+                    assert resolved_root_id is not None
+                    if not force_refresh:
+                        if ym_key in month_cache:
+                            return month_cache[ym_key]
+                        if cache_enabled:
+                            cached_mid = bucket["months"].get(ym_key)
+                            if isinstance(cached_mid, str) and cached_mid.strip():
+                                month_cache[ym_key] = cached_mid.strip()
+                                month_from_cache.add(ym_key)
+                                return month_cache[ym_key]
+                    else:
+                        old_mid = month_cache.pop(ym_key, None)
+                        month_from_cache.discard(ym_key)
+                        if cache_enabled:
+                            cached_old = bucket["months"].pop(ym_key, None)
+                            for stale_mid in (old_mid, cached_old):
+                                if stale_mid:
+                                    bucket["hashes_by_month_id"].pop(stale_mid, None)
+                            month_hashes_cache.pop(ym_key, None)
+                            cache_dirty = True
 
-                ym = rec["ym"]
-                full_sha256 = rec["full_sha256"]
-                hash16 = rec["hash16"]
-                hash8 = rec["hash8"]
-                target_name = rec["target_name"]
-
-                if ym in month_errors:
-                    _fail_record(rec, month_errors[ym])
-                    continue
-
-                try:
-                    month_id = resolve_month_folder(
-                        resolved_root_id, ym, month_cache, timeout=timeout, deadline=deadline
-                    )
-                    if ym not in month_hashes_cache:
-                        month_hashes_cache[ym] = list_month_archived_hashes(
-                            month_id, timeout=timeout, deadline=deadline
+                    try:
+                        mid = resolve_month_folder(
+                            resolved_root_id,
+                            ym_key,
+                            month_cache,
+                            timeout=timeout,
+                            deadline=deadline,
+                            strict_privacy=strict_privacy,
                         )
-                except ArchiveError as exc:
-                    if exc.code in ABORT_BATCH_CODES:
-                        batch_abort_err = exc
-                        _fail_record(rec, exc)
-                    else:
-                        month_errors[ym] = exc
-                        _fail_record(rec, exc)
-                    continue
+                    except ArchiveError as exc:
+                        if exc.code == "NOT_FOUND" and root_from_cache:
+                            root_from_cache = False
+                            bucket["root_id"] = ""
+                            bucket["months"] = {}
+                            bucket["hashes_by_month_id"] = {}
+                            month_cache.clear()
+                            month_from_cache.clear()
+                            month_hashes_cache.clear()
+                            cache_dirty = True
+                            resolved_root_id = resolve_root_folder(
+                                clean_root, "", timeout=timeout, deadline=deadline, strict_privacy=strict_privacy
+                            )
+                            bucket["root_id"] = resolved_root_id
+                            mid = resolve_month_folder(
+                                resolved_root_id,
+                                ym_key,
+                                month_cache,
+                                timeout=timeout,
+                                deadline=deadline,
+                                strict_privacy=strict_privacy,
+                            )
+                        else:
+                            raise
+                    month_from_cache.discard(ym_key)
+                    if cache_enabled and bucket["months"].get(ym_key) != mid:
+                        prev_mid = bucket["months"].get(ym_key)
+                        if prev_mid and prev_mid != mid:
+                            bucket["hashes_by_month_id"].pop(prev_mid, None)
+                        bucket["months"][ym_key] = mid
+                        cache_dirty = True
+                    return mid
 
-                month_seen = batch_seen_by_month.setdefault(ym, {})
-                if full_sha256 in month_seen:
-                    rec["status"] = "duplicate_skipped"
-                    rec["drive_path"] = f"{clean_root}/{ym}/{month_seen[full_sha256]}"
-                    continue
+                for idx in valid_indices:
+                    rec, data = prepared[idx]
+                    assert data is not None
+                    if batch_abort_err is not None:
+                        _fail_record(rec, batch_abort_err)
+                        continue
 
-                month_unknown = unknown_by_month.setdefault(ym, set())
-                if full_sha256 in month_unknown:
-                    rec["status"] = "unknown"
-                    rec["error_code"] = "DUPLICATE_OF_UNKNOWN_UPLOAD"
-                    rec["error"] = "同批相同原图前次上传状态未知，已跳过以防重复上传"
-                    continue
+                    ym = rec["ym"]
+                    full_sha256 = rec["full_sha256"]
+                    hash16 = rec["hash16"]
+                    hash8 = rec["hash8"]
+                    target_name = rec["target_name"]
 
-                month_index = month_hashes_cache[ym]
-                existing_name = month_index.get(hash16) or month_index.get(hash8)
-                if existing_name:
-                    month_seen[full_sha256] = existing_name
-                    rec["status"] = "duplicate_skipped"
-                    rec["drive_path"] = f"{clean_root}/{ym}/{existing_name}"
-                    continue
+                    if ym in month_errors:
+                        _fail_record(rec, month_errors[ym])
+                        continue
 
-                try:
-                    upload_bytes(data, target_name, month_id, rec["detected_mime"], timeout=timeout, deadline=deadline)
-                    month_seen[full_sha256] = target_name
-                    month_index[hash16] = target_name
-                    rec["status"] = "uploaded"
-                    rec["drive_path"] = f"{clean_root}/{ym}/{target_name}"
-                except ArchiveError as exc:
-                    if exc.code == "TIMEOUT":
-                        month_unknown.add(full_sha256)
-                        rec["status"] = "unknown"
-                        rec["error_code"] = "UPLOAD_TIMEOUT_UNKNOWN"
-                        rec["error"] = "上传超时，远端状态未知；已中止重试以防重复上传，请稍后只读核验"
-                    else:
+                    try:
+                        month_id = _resolve_month_with_recovery(ym)
+                        if ym not in month_hashes_cache:
+                            now_ts = time.time()
+                            local_index = _get_fresh_cached_hashes(bucket, month_id, now_ts) if cache_enabled else {}
+                            if dedupe:
+                                try:
+                                    remote_index = list_month_archived_hashes(
+                                        month_id, timeout=timeout, deadline=deadline
+                                    )
+                                except ArchiveError as exc:
+                                    if exc.code == "NOT_FOUND" and (ym in month_from_cache or root_from_cache):
+                                        month_id = _resolve_month_with_recovery(ym, force_refresh=True)
+                                        local_index = {}
+                                        remote_index = list_month_archived_hashes(
+                                            month_id, timeout=timeout, deadline=deadline
+                                        )
+                                    else:
+                                        raise
+                                local_index = dict(remote_index)
+                                if cache_enabled:
+                                    _put_cached_hashes(bucket, month_id, local_index, now_ts)
+                                    cache_dirty = True
+                            month_hashes_cache[ym] = local_index
+                    except ArchiveError as exc:
                         if exc.code in ABORT_BATCH_CODES:
                             batch_abort_err = exc
-                        _fail_record(rec, exc)
+                            _fail_record(rec, exc)
+                        else:
+                            month_errors[ym] = exc
+                            _fail_record(rec, exc)
+                        continue
+
+                    month_seen = batch_seen_by_month.setdefault(ym, {})
+                    if full_sha256 in month_seen:
+                        rec["status"] = "duplicate_skipped"
+                        rec["drive_path"] = f"{clean_root}/{ym}/{month_seen[full_sha256]}"
+                        continue
+
+                    month_unknown = unknown_by_month.setdefault(ym, set())
+                    if full_sha256 in month_unknown:
+                        rec["status"] = "unknown"
+                        rec["error_code"] = "DUPLICATE_OF_UNKNOWN_UPLOAD"
+                        rec["error"] = "同批相同原图前次上传状态未知，已跳过以防重复上传"
+                        continue
+
+                    month_index = month_hashes_cache[ym]
+                    existing_name = month_index.get(hash16) or month_index.get(hash8)
+                    if existing_name:
+                        month_seen[full_sha256] = existing_name
+                        rec["status"] = "duplicate_skipped"
+                        rec["drive_path"] = f"{clean_root}/{ym}/{existing_name}"
+                        continue
+
+                    try:
+                        try:
+                            upload_bytes(
+                                data, target_name, month_id, rec["detected_mime"], timeout=timeout, deadline=deadline
+                            )
+                        except ArchiveError as exc:
+                            if exc.code == "NOT_FOUND" and (ym in month_from_cache or root_from_cache):
+                                month_id = _resolve_month_with_recovery(ym, force_refresh=True)
+                                month_index = (
+                                    _get_fresh_cached_hashes(bucket, month_id, time.time()) if cache_enabled else {}
+                                )
+                                month_hashes_cache[ym] = month_index
+                                upload_bytes(
+                                    data, target_name, month_id, rec["detected_mime"], timeout=timeout, deadline=deadline
+                                )
+                            else:
+                                raise
+                        month_seen[full_sha256] = target_name
+                        month_index[hash16] = target_name
+                        if cache_enabled:
+                            _put_cached_hashes(bucket, month_id, month_index, time.time())
+                            cache_dirty = True
+                        rec["status"] = "uploaded"
+                        rec["drive_path"] = f"{clean_root}/{ym}/{target_name}"
+                    except ArchiveError as exc:
+                        if exc.code == "TIMEOUT":
+                            month_unknown.add(full_sha256)
+                            rec["status"] = "unknown"
+                            rec["error_code"] = "UPLOAD_TIMEOUT_UNKNOWN"
+                            rec["error"] = "上传超时，远端状态未知；已中止重试以防重复上传，请稍后只读核验"
+                        else:
+                            if exc.code in ABORT_BATCH_CODES:
+                                batch_abort_err = exc
+                            _fail_record(rec, exc)
+        finally:
+            if cache_dirty and cache_path is not None:
+                _save_cache(cache_path, cache_data)
 
     results = []
     for rec, _ in prepared:
@@ -791,6 +1063,9 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=DEFAULT_CALL_TIMEOUT_SEC, help="单次 gdrive 调用超时秒数")
     parser.add_argument("--budget", type=float, default=DEFAULT_BATCH_BUDGET_SEC, help="整批归档总时间预算秒数")
     parser.add_argument("--dry-run", action="store_true", help="仅校验魔数与命名，不调用 gdrive")
+    parser.add_argument("--dedupe", action="store_true", help="列举远端月份目录做跨会话去重（补发原图时使用）")
+    parser.add_argument("--strict-privacy", action="store_true", help="启用严格目录私有性复检（info + permissions）")
+    parser.add_argument("--no-cache", action="store_true", help="本次跳过本地目录与哈希缓存")
     args = parser.parse_args()
 
     try:
@@ -817,12 +1092,15 @@ def main() -> None:
             timeout=args.timeout,
             budget=args.budget,
             dry_run=args.dry_run,
+            dedupe=args.dedupe,
+            strict_privacy=args.strict_privacy,
+            use_cache=not args.no_cache,
         )
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(compact_json({"ok": False, "error": str(exc)}), file=sys.stderr)
         sys.exit(1)
 
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    print(compact_json(out))
     if not out["ok"]:
         sys.exit(1)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Any
 
@@ -11,6 +12,7 @@ from common import (
     MEAL_HEADERS,
     SUPPLEMENTS_HEADERS,
     SUPPLEMENTS_PATH,
+    compact_json,
     get_effective_targets_for_date,
     load_profile,
     meal_file_for_date,
@@ -42,9 +44,95 @@ def infer_meal_type(hour: int) -> str:
 
 
 MEAL_TYPES = ("breakfast", "lunch", "dinner", "snack")
+MEAL_LABELS = {"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐", "snack": "加餐"}
 SOURCES = ("tier1_personal", "tier2_cfcd", "tier3_web", "tier3_web_ref", "tier3_web_official", "estimated")
 PER_100 = ("kcal_100g", "protein_100g", "fat_100g", "carbs_100g", "fiber_100g")
 TOTALS = ("calories_kcal", "protein_g", "fat_g", "carbs_g", "fiber_g")
+REDUNDANT_NAME_TAG_RE = re.compile(r"[（(](?:熟重|熟可食部|熟重折算|熟折算|熟米饭|去骨熟重|去壳熟肉|代表值)[）)]")
+
+
+def _clean_display_name(name: str) -> str:
+    cleaned = REDUNDANT_NAME_TAG_RE.sub("", name).strip()
+    return cleaned or name
+
+
+def _format_gap(remaining: float) -> str:
+    if remaining < 0:
+        return f"超 {abs(remaining):.1f}"
+    if remaining == 0:
+        return "已达标"
+    return f"{remaining:.1f}"
+
+
+def render_progress_table(summary: dict[str, Any]) -> str:
+    totals = summary["daily_totals"]
+    progress = summary.get("target_progress")
+    adj = summary.get("workout_adjustment") or {}
+    if summary.get("day_type") == "training" and adj.get("total_bonus_kcal", 0) > 0:
+        heading = f"### 📊 今日进度（训练日 +{adj['total_bonus_kcal']} kcal）"
+    elif summary.get("day_type") == "training":
+        heading = "### 📊 今日进度（训练日）"
+    else:
+        heading = "### 📊 今日进度（休息日基底）"
+
+    c_logged = float(summary.get("creatine_logged_g") or 0.0)
+    c_target = float(summary.get("creatine_target_g") or 5.0)
+    if c_logged >= c_target:
+        c_gap = "已达标"
+    elif c_logged > 0:
+        c_gap = f"{c_target - c_logged:.1f}"
+    else:
+        c_gap = "未打卡"
+
+    lines = [heading, "| 指标 | 今日累计 | 缺口 |", "| :--- | ---: | ---: |"]
+    specs = [
+        ("热量 kcal", "calories_kcal"),
+        ("蛋白 g", "protein_g"),
+        ("脂肪 g", "fat_g"),
+        ("碳水 g", "carbs_g"),
+        ("纤维 g", "fiber_g"),
+    ]
+    for label, key in specs:
+        val = float(totals.get(key) or 0.0)
+        if progress and f"target_{key}" in progress:
+            tgt = progress[f"target_{key}"]
+            rem = float(progress[f"remaining_{key}"])
+            lines.append(f"| {label} | {val:.1f} / {tgt} | {_format_gap(rem)} |")
+        else:
+            lines.append(f"| {label} | {val:.1f} | 未初始化 |")
+    lines.append(f"| 肌酸 g | {c_logged:.1f} / {c_target:.1f} | {c_gap} |")
+    return "\n".join(lines)
+
+
+def render_meal_markdown(
+    meal_type: str,
+    added: list[dict[str, str]] | None,
+    subtotal: dict[str, float] | None,
+    summary: dict[str, Any],
+) -> dict[str, str]:
+    blocks: dict[str, str] = {"progress_table": render_progress_table(summary)}
+    if added and subtotal:
+        label = MEAL_LABELS.get(meal_type, meal_type)
+        blocks["meal_header"] = (
+            f"### 🍱 本餐总览（{label}）\n"
+            f"> **{subtotal['calories_kcal']:.1f} kcal**\n>\n"
+            f"> 蛋 {subtotal['protein_g']:.1f}g · 脂 {subtotal['fat_g']:.1f}g · "
+            f"碳 {subtotal['carbs_g']:.1f}g · 纤 {subtotal['fiber_g']:.1f}g"
+        )
+        sorted_items = sorted(added, key=lambda r: float(r["calories_kcal"]), reverse=True)
+        item_lines = [f"<details>\n<summary>🥢 查看本餐拆解（{len(sorted_items)} 项）</summary>\n"]
+        for r in sorted_items:
+            grams = float(r["grams"])
+            grams_str = f"{grams:.0f}g" if grams.is_integer() else f"{grams:.1f}g"
+            disp = _clean_display_name(r["food_name"])
+            item_lines.append(
+                f"- **{disp}** {grams_str} · **{float(r['calories_kcal']):.1f} kcal**\n"
+                f"  - 蛋 {float(r['protein_g']):.1f}g · 脂 {float(r['fat_g']):.1f}g · "
+                f"碳 {float(r['carbs_g']):.1f}g · 纤 {float(r['fiber_g']):.1f}g"
+            )
+        item_lines.append("\n</details>")
+        blocks["breakdown_details"] = "\n".join(item_lines)
+    return blocks
 
 
 def prepare_creatine(day: str, grams: float, note: str, *, replace: bool, allow_duplicate: bool):
@@ -224,6 +312,7 @@ def main() -> None:
     meal.add_argument("--update-row", type=int, default=None, help="按月表 1-based 行号按比例修正克重")
     parser.add_argument("--grams", type=float, default=None, help="配合 --update-row 使用的新克重")
     meal.add_argument("--delete-row", type=int, default=None, help="按月表 1-based 行号删除记录")
+    parser.add_argument("--include-entries", action="store_true", help="写操作时也在 summary 中返回当日全部历史明细")
     args = parser.parse_args()
 
     out: dict[str, Any] = {"ok": True}
@@ -260,12 +349,19 @@ def main() -> None:
                     write_csv_rows(SUPPLEMENTS_PATH, SUPPLEMENTS_HEADERS, supplements)
         elif dose is not None:
             write_csv_rows(SUPPLEMENTS_PATH, SUPPLEMENTS_HEADERS, supplements)
-        out["summary"] = get_day_summary(day)
+        summary = get_day_summary(day)
+        if args.show_date is None:
+            out["markdown_blocks"] = render_meal_markdown(
+                meal_type, out.get("meal_added"), out.get("meal_subtotal"), summary
+            )
+        if args.show_date is None and not args.include_entries:
+            summary.pop("entries", None)
+        out["summary"] = summary
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(compact_json({"ok": False, "error": str(exc)}), file=sys.stderr)
         sys.exit(1)
 
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    print(compact_json(out))
 
 
 if __name__ == "__main__":

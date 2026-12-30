@@ -10,6 +10,7 @@ from typing import Any
 from common import (
     WORKOUT_HEADERS,
     WORKOUTS_PATH,
+    compact_json,
     estimate_workout_energy,
     get_weight_as_of,
     infer_intensity_from_rpe,
@@ -23,7 +24,7 @@ from common import (
     read_csv_rows,
     write_csv_rows,
 )
-from log_meal import get_day_summary
+from log_meal import get_day_summary, render_progress_table
 
 WORKOUT_TYPES = [
     "push",
@@ -145,6 +146,7 @@ def main() -> None:
     parser.add_argument("--allow-duplicate", action="store_true", help="确认重复追加训练")
     action.add_argument("--show-date", default="", help="仅查看该日期训练与动态目标汇总")
     action.add_argument("--delete-row", type=int, default=None, help="按 workouts.csv 1-based 行号删除记录")
+    parser.add_argument("--include-entries", action="store_true", help="写操作时也在 summary 中返回当日全部饮食明细")
     args = parser.parse_args()
 
     out: dict[str, Any] = {"ok": True}
@@ -178,12 +180,17 @@ def main() -> None:
         elif not args.show_date:
             raise ValueError("请提供 --type（新增训练）、--show-date 或 --delete-row")
 
-        out["summary"] = get_day_summary(day)
+        summary = get_day_summary(day)
+        if not args.show_date:
+            out["markdown_blocks"] = {"progress_table": render_progress_table(summary)}
+        if not args.show_date and not args.include_entries:
+            summary.pop("entries", None)
+        out["summary"] = summary
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(compact_json({"ok": False, "error": str(exc)}), file=sys.stderr)
         sys.exit(1)
 
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    print(compact_json(out))
 
 
 if __name__ == "__main__":
