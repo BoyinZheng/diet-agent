@@ -32,12 +32,25 @@ VALID_AUDIT_TAG_RE = re.compile(
     r"(?:^| )\[AGY已核 (\d{4}-\d{2}-\d{2}) \| (?:Codex已核 (\d{4}-\d{2}-\d{2})|Codex未核)\]$"
 )
 ANY_AUDIT_BRACKET_RE = re.compile(
-    r"\[[^\]]*(?:AGY已核|AGY未核|Codex已核|Codex未核)[^\]]*\]"
+    r"\[[^\]]*(?:AGY\s*(?:已核|未核)|Codex\s*(?:已核|未核))[^\]]*\]",
+    re.IGNORECASE,
 )
-ANY_AUDIT_TOKEN_RE = re.compile(r"AGY已核|AGY未核|Codex已核|Codex未核")
+ANY_AUDIT_TOKEN_RE = re.compile(
+    r"(?:AGY\s*(?:已核|未核)|Codex\s*(?:已核|未核))",
+    re.IGNORECASE,
+)
+
+
+ISO_DATE_STRICT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+BARE_AUDIT_FRAGMENT_RE = re.compile(
+    r"(?:AGY\s*(?:已核|未核)|Codex\s*(?:已核|未核))(?:\s*\d{4}-\d{2}-\d{2}|\s*\d{8})?(?:\s*[|｜]\s*(?:AGY\s*(?:已核|未核)|Codex\s*(?:已核|未核))(?:\s*\d{4}-\d{2}-\d{2}|\s*\d{8})?)?",
+    re.IGNORECASE,
+)
 
 
 def _parse_iso_date_not_future(raw: str, ref_today: date) -> tuple[date | None, str | None]:
+    if not isinstance(raw, str) or not ISO_DATE_STRICT_RE.fullmatch(raw):
+        return None, f"审核标记日期必须为严格 YYYY-MM-DD 格式: {raw!r}"
     try:
         parsed = date.fromisoformat(raw)
     except ValueError:
@@ -48,9 +61,10 @@ def _parse_iso_date_not_future(raw: str, ref_today: date) -> tuple[date | None, 
 
 
 def strip_audit_tags(notes: str) -> str:
-    """Remove any trailing or embedded dual-audit bracket tags and normalize edge spacing."""
+    """Remove any trailing, bracketed, or bare malformed dual-audit tags and normalize spacing."""
     text = sanitize_csv_text(notes)
     cleaned = ANY_AUDIT_BRACKET_RE.sub("", text)
+    cleaned = BARE_AUDIT_FRAGMENT_RE.sub("", cleaned)
     cleaned = re.sub(r" {2,}", " ", cleaned).strip()
     return cleaned
 
@@ -173,16 +187,16 @@ def format_notes_with_audit_tag(
 ) -> str:
     """Attach a canonical dual-reviewer audit suffix to clean business notes."""
     ref_today = today or now_beijing().date()
-    _, agy_err = _parse_iso_date_not_future(agy_date, ref_today)
-    if agy_err:
-        raise ValueError(agy_err)
+    agy_parsed, agy_err = _parse_iso_date_not_future(agy_date, ref_today)
+    if agy_err or agy_parsed is None:
+        raise ValueError(agy_err or "无效 agy_date")
     if codex_date is not None:
-        _, codex_err = _parse_iso_date_not_future(codex_date, ref_today)
-        if codex_err:
-            raise ValueError(codex_err)
-        tag = f"[AGY已核 {agy_date} | Codex已核 {codex_date}]"
+        codex_parsed, codex_err = _parse_iso_date_not_future(codex_date, ref_today)
+        if codex_err or codex_parsed is None:
+            raise ValueError(codex_err or "无效 codex_date")
+        tag = f"[AGY已核 {agy_parsed.isoformat()} | Codex已核 {codex_parsed.isoformat()}]"
     else:
-        tag = f"[AGY已核 {agy_date} | Codex未核]"
+        tag = f"[AGY已核 {agy_parsed.isoformat()} | Codex未核]"
     clean_business = strip_audit_tags(business_notes)
     if ANY_AUDIT_TOKEN_RE.search(clean_business):
         raise ValueError("业务备注包含残留审核标记文本，请清理后再打标")
@@ -361,46 +375,86 @@ def search_food(query: str, limit: int = 5) -> dict[str, Any]:
 
 def add_personal_food(args: argparse.Namespace) -> dict[str, Any]:
     rows = read_csv_rows(MY_FOODS_PATH)
-    clean_notes = strip_audit_tags(args.notes)
-    if ANY_AUDIT_TOKEN_RE.search(clean_notes):
-        raise ValueError("--notes 不应手工携带审核标记文本，请通过审核确认流程打标")
+    clean_name = sanitize_csv_text(args.name)
+    existing_idx = next(
+        (i for i, r in enumerate(rows) if r.get("name", "").strip().lower() == clean_name.lower()),
+        None,
+    )
+    existing = rows[existing_idx] if existing_idx is not None else None
+
+    if existing is not None:
+        # Partial CLI updates inherit omitted fields (None) so alias-only updates never zero nutrition data!
+        existing_tag = parse_audit_tag(existing.get("notes", ""))
+        aliases_val = sanitize_csv_text(args.aliases) if args.aliases is not None else existing.get("aliases", "")
+        serving_val = (
+            str(valid_number(args.default_serving, "default-serving", positive=True))
+            if args.default_serving is not None
+            else existing.get("default_serving_g", "")
+        )
+        kcal_val = f"{valid_number(args.kcal, 'kcal'):.1f}" if args.kcal is not None else existing.get("calories_kcal", "0.0")
+        protein_val = f"{valid_number(args.protein, 'protein'):.1f}" if args.protein is not None else existing.get("protein_g", "0.0")
+        fat_val = f"{valid_number(args.fat, 'fat'):.1f}" if args.fat is not None else existing.get("fat_g", "0.0")
+        carbs_val = f"{valid_number(args.carbs, 'carbs'):.1f}" if args.carbs is not None else existing.get("carbs_g", "0.0")
+        fiber_val = f"{valid_number(args.fiber, 'fiber'):.1f}" if args.fiber is not None else existing.get("fiber_g", "0.0")
+        source_val = sanitize_csv_text(args.source) if args.source is not None else existing.get("source", "personal")
+        if args.notes is not None:
+            clean_notes = strip_audit_tags(args.notes)
+            if ANY_AUDIT_TOKEN_RE.search(clean_notes):
+                raise ValueError("--notes 不应手工携带审核标记文本，请通过审核确认流程打标")
+        else:
+            clean_notes = strip_audit_tags(existing.get("notes", ""))
+    else:
+        existing_tag = None
+        aliases_val = sanitize_csv_text(args.aliases or "")
+        serving_val = (
+            str(valid_number(args.default_serving, "default-serving", positive=True))
+            if args.default_serving is not None
+            else ""
+        )
+        kcal_val = f"{valid_number(0.0 if args.kcal is None else args.kcal, 'kcal'):.1f}"
+        protein_val = f"{valid_number(0.0 if args.protein is None else args.protein, 'protein'):.1f}"
+        fat_val = f"{valid_number(0.0 if args.fat is None else args.fat, 'fat'):.1f}"
+        carbs_val = f"{valid_number(0.0 if args.carbs is None else args.carbs, 'carbs'):.1f}"
+        fiber_val = f"{valid_number(0.0 if args.fiber is None else args.fiber, 'fiber'):.1f}"
+        source_val = sanitize_csv_text(args.source if args.source is not None else "personal")
+        clean_notes = strip_audit_tags(args.notes or "")
+        if ANY_AUDIT_TOKEN_RE.search(clean_notes):
+            raise ValueError("--notes 不应手工携带审核标记文本，请通过审核确认流程打标")
+
     new_row = {
-        "name": sanitize_csv_text(args.name),
-        "aliases": sanitize_csv_text(args.aliases),
-        "default_serving_g": str(valid_number(args.default_serving, "default-serving", positive=True)) if args.default_serving is not None else "",
-        "calories_kcal": f"{valid_number(args.kcal, 'kcal'):.1f}",
-        "protein_g": f"{valid_number(args.protein, 'protein'):.1f}",
-        "fat_g": f"{valid_number(args.fat, 'fat'):.1f}",
-        "carbs_g": f"{valid_number(args.carbs, 'carbs'):.1f}",
-        "fiber_g": f"{valid_number(args.fiber, 'fiber'):.1f}",
-        "source": sanitize_csv_text(args.source),
+        "name": clean_name,
+        "aliases": aliases_val,
+        "default_serving_g": serving_val,
+        "calories_kcal": kcal_val,
+        "protein_g": protein_val,
+        "fat_g": fat_val,
+        "carbs_g": carbs_val,
+        "fiber_g": fiber_val,
+        "source": source_val,
         "notes": clean_notes,
     }
 
-    updated = False
     audit_tag_action = "none"
-    for i, r in enumerate(rows):
-        if r.get("name", "").strip().lower() == new_row["name"].lower():
-            existing_tag = parse_audit_tag(r.get("notes", ""))
-            if existing_tag["valid"] and existing_tag["status"] in ("both_verified", "agy_only"):
-                try:
-                    same_substantive = _substantive_food_key(r) == _substantive_food_key(new_row)
-                except ValueError:
-                    same_substantive = False
-                if same_substantive:
-                    new_row["notes"] = (
-                        f"{clean_notes} {existing_tag['raw_tag']}" if clean_notes else existing_tag["raw_tag"]
-                    )
-                    audit_tag_action = "preserved"
-                else:
-                    audit_tag_action = "cleared"
-            elif existing_tag["status"] == "invalid_tag":
-                audit_tag_action = "cleared_invalid"
-            rows[i] = new_row
-            updated = True
-            break
-    if not updated:
+    if existing_idx is not None and existing is not None and existing_tag is not None:
+        if existing_tag["valid"] and existing_tag["status"] in ("both_verified", "agy_only"):
+            try:
+                same_substantive = _substantive_food_key(existing) == _substantive_food_key(new_row)
+            except ValueError:
+                same_substantive = False
+            if same_substantive:
+                new_row["notes"] = (
+                    f"{clean_notes} {existing_tag['raw_tag']}" if clean_notes else existing_tag["raw_tag"]
+                )
+                audit_tag_action = "preserved"
+            else:
+                audit_tag_action = "cleared"
+        elif existing_tag["status"] == "invalid_tag":
+            audit_tag_action = "cleared_invalid"
+        rows[existing_idx] = new_row
+        updated = True
+    else:
         rows.append(new_row)
+        updated = False
 
     write_csv_rows(MY_FOODS_PATH, MY_FOODS_HEADERS, rows)
     return {
@@ -417,15 +471,15 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=5, help="每级最多返回条数")
     parser.add_argument("--add-personal", action="store_true", help="添加或更新个人常用食物库")
     parser.add_argument("--name", default="", help="食物名称")
-    parser.add_argument("--aliases", default="", help="别名，用 | 分隔")
+    parser.add_argument("--aliases", default=None, help="别名，用 | 分隔")
     parser.add_argument("--default-serving", type=float, default=None, help="默认一份克重 (g)")
-    parser.add_argument("--kcal", type=float, default=0.0, help="每100g热量 (kcal)")
-    parser.add_argument("--protein", type=float, default=0.0, help="每100g蛋白质 (g)")
-    parser.add_argument("--fat", type=float, default=0.0, help="每100g脂肪 (g)")
-    parser.add_argument("--carbs", type=float, default=0.0, help="每100g碳水 (g)")
-    parser.add_argument("--fiber", type=float, default=0.0, help="每100g膳食纤维 (g)")
-    parser.add_argument("--source", default="personal", help="数据来源 (label_photo/web_official/personal)")
-    parser.add_argument("--notes", default="", help="备注")
+    parser.add_argument("--kcal", type=float, default=None, help="每100g热量 (kcal)")
+    parser.add_argument("--protein", type=float, default=None, help="每100g蛋白质 (g)")
+    parser.add_argument("--fat", type=float, default=None, help="每100g脂肪 (g)")
+    parser.add_argument("--carbs", type=float, default=None, help="每100g碳水 (g)")
+    parser.add_argument("--fiber", type=float, default=None, help="每100g膳食纤维 (g)")
+    parser.add_argument("--source", default=None, help="数据来源 (label_photo/web_official/personal)")
+    parser.add_argument("--notes", default=None, help="备注")
     args = parser.parse_args()
 
     if args.add_personal:
