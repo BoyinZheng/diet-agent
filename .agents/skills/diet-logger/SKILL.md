@@ -25,6 +25,30 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食/训练
 
 ---
 
+## 原图归档规范（Google Drive 私有存档，非阻塞）
+
+1. **执行时机与降级原则**：在完成入账脚本与 `git push` **之后**再执行归档；若环境未启用 Google Drive 插件（`gdrive`）、拿不到原图本地路径、或上传报错/超时，**绝不阻塞或回滚记账**，仅在回复末尾简注一句未归档即可（禁止截图重建冒充原图）。
+2. **目录、命名与隐私边界**：统一由 `archive_media.py` 在系统临时目录中转并上传至个人私有目录 `DietAgent/YYYY-MM/YYYY-MM-DD_HHMM_<kind>_<hash8><ext>`：
+   - `<kind>` 取值：`breakfast` / `lunch` / `dinner` / `snack` / `label` / `body`。
+   - 脚本按**文件头魔数**识别真实图片扩展名与 MIME（不轻信 `.png` 等上传占位后缀），并按原始字节 SHA-256 前 8 位在当月目录内自动去重；若发现同名目录分裂会安全中止。
+   - 严禁对目录/文件开启任何分享权限，严禁把 Drive 链接或文件/目录 ID 写入公开 CSV/JSON，严禁在 Git 仓库内落盘图片临时文件。
+   - 补发餐食原图时沿用原餐北京时间（`--date` / `--time`）；删除餐食记录时默认保留 Drive 原图；跨日康乐达截图按接收当日北京时间归档。
+3. **调用方式**：
+   ```bash
+   # 单图或同类别多图
+   python .agents/skills/diet-logger/scripts/archive_media.py \
+     --kind lunch --date 2026-12-30 --time 12:15 \
+     /home/antigravity/upload/<uuid>/image.png
+
+   # 同条消息混发多类图片（如餐食照 + 营养成分表）
+   python .agents/skills/diet-logger/scripts/archive_media.py --items-json '[
+     {"path":"/home/antigravity/upload/<id1>/image.png","kind":"lunch","date":"2026-12-30","time":"12:15"},
+     {"path":"/home/antigravity/upload/<id2>/image.png","kind":"label","date":"2026-12-30","time":"12:15"}
+   ]'
+   ```
+
+---
+
 ## 工作流 1：收到营养成分表 / 配料表照片
 
 1. 从照片读取每份或每 100g（/100ml）的能量、蛋白质、脂肪、碳水化合物、膳食纤维（若有）以及每勺/每份克重。
@@ -39,7 +63,7 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食/训练
      --source "label_photo" \
      --notes "每勺30g"
    ```
-3. 如果用户同时说明“刚喝了一勺/刚吃了”，立刻按工作流 2 入账；否则检查 git status --short，确认没有图片后仅暂存 data/my_foods.csv，再提交并推送。
+3. 如果用户同时说明“刚喝了一勺/刚吃了”，立刻按工作流 2 入账（混发餐食照与配料表照时一起归档）；否则检查 `git status --short`，确认没有图片后仅暂存 `data/my_foods.csv`，提交推送后按顶部「原图归档规范」调用 `archive_media.py --kind label` 归档配料表原图（失败不阻塞）。
 
 ---
 
@@ -89,9 +113,9 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
   python .agents/skills/diet-logger/scripts/log_meal.py --date 2026-12-27 --update-row 1 --grams 100 --note "米饭吃了一半"
   ```
 
-### 第 4 步：立即提交并推送 GitHub
+### 第 4 步：立即提交并推送 GitHub，再顺手归档原图
 
-按顶部「Git 同步与推送规范」执行：先运行 `git status --short` 检查改动并确认没有图片，再按实际变更精确暂存（例如 `git add -- data/meals/2026-12.csv`），提交并推送到远端 `main`（若推送被拒则先 `git pull --rebase origin main` 再推）。禁止整目录 `git add data/ config/`。
+按顶部「Git 同步与推送规范」执行：先运行 `git status --short` 检查改动并确认没有图片，再按实际变更精确暂存（例如 `git add -- data/meals/2026-12.csv`），提交并推送到远端 `main`（若推送被拒则先 `git pull --rebase origin main` 再推）。禁止整目录 `git add data/ config/`。推送完成后，若本轮包含餐食/配料表原图且环境有本地图片路径，按顶部「原图归档规范」调用 `archive_media.py` 归档到私人 Google Drive（失败不阻塞记账）。
 
 ### 第 5 步：按手机端友好结构输出回复
 
@@ -155,7 +179,7 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
      {"date":"2026-12-27","weight_kg":72.6,"body_fat_pct":16.4}
    ]'
    ```
-3. 顺手运行一次 `weekly_review.py` 查看趋势状态（不自动改已有目标），然后提交推送：
+3. 顺手运行一次 `weekly_review.py` 查看趋势状态（不自动改已有目标），然后提交推送，并在推送后按顶部「原图归档规范」调用 `archive_media.py --kind body` 归档体脂截图（失败不阻塞）：
    ```bash
    git status --short
    git add -- data/body_metrics.csv config/profile.json
