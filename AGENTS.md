@@ -25,8 +25,8 @@
    - `config/profile.json` 仅在首次拿到有效体重数据时允许自动初始化基线；
    - 初始化完成后，**绝不擅自修改** `config/profile.json` 中的基底热量与三大营养素目标——必须运行 `weekly_review.py` 输出客观建议（或经用户明确要求 `--recalc-baseline`），等用户明确同意后再应用更新。
 8. **时区统一**：所有日期与时间默认按北京时间（`Asia/Shanghai`, UTC+8）记录。
-9. **Git 同步与推送规范**：每次读/写数据、配置或提交前，先执行 `git pull --rebase origin main` 同步远端 `main` 最新状态（防止旧云端会话或本地副本基于过期数据操作）；提交前先用 `git status --short` 确认无图片或敏感文件，仅精准暂存本次变更的具体文件（禁止整目录 `git add data/` 或 `config/`），提交后执行 `git push origin main`；若推送因远端领先被拒，先 `git pull --rebase origin main`（如有 CSV 冲突须合并保留双方有效记录，不得覆盖丢行）再重新推送。
-10. **原图私有归档（Google Drive，非阻塞）**：当收到餐食照、营养成分表照或康乐达体脂截图，且当前环境可读取原图本地文件路径并启用了 Google Drive 插件（`gdrive`）时，在完成主记账与 `git push` 后调用 `.agents/skills/diet-logger/scripts/archive_media.py` 将原图按月归档至个人私有目录 `DietAgent/YYYY-MM/`（按文件头魔数识别真实格式并按 SHA-256 前 8 位防重；禁止开启分享、禁止在仓库内创建图片临时文件、禁止将 Drive 链接或 ID 写入公开仓库）。若插件未启用、上传失败或环境无原图路径，**绝不阻塞正常记账与推送**，仅在回复末尾简短提醒一句即可。
+9. **Git 同步与推送规范**：每次工作流开始读写前（工作区干净时），先执行 `git pull --rebase origin main` 同步远端 `main` 最新状态（防止旧云端会话或本地副本基于过期数据操作；已有未提交改动时不要中途重复 rebase）；提交前先用 `git status --short` 确认无图片或敏感文件，仅精准暂存本次变更的具体文件（禁止整目录 `git add data/` 或 `config/`），提交后执行 `git push origin main`；若推送因远端领先被拒，再执行 `git pull --rebase origin main`（如有 CSV 冲突须合并保留双方有效记录，不得覆盖丢行）并重新推送。
+10. **原图私有归档（Google Drive，非阻塞）**：当收到餐食照、营养成分表照或康乐达体脂截图，且当前环境可读取原图本地文件路径并启用了 Google Drive 插件（`gdrive`）时，在完成主记账与 `git push` 后（若仅为补发原图且无 CSV 变更，可直接归档）调用 `.agents/skills/diet-logger/scripts/archive_media.py` 将原图按月归档至个人私有目录 `DietAgent/YYYY-MM/`。脚本仅按文件头魔数识别图片格式、校验目标目录为本人独占且未共享、按月目录全量列举并以 SHA-256 前 16 位去重（兼容旧 8 位文件）、仅在系统临时目录中转并受总时间预算约束；严禁开启分享、严禁在仓库内创建图片临时文件、严禁将 Drive 链接或 ID 写入公开仓库。若插件未启用、目录非私有、上传失败或超时状态未知，**绝不阻塞正常记账与推送**，也禁止盲目重试上传，仅在回复末尾简短提醒一句即可。
 
 ## 三、回复风格（适配手机屏幕）
 

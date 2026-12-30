@@ -17,7 +17,7 @@
 1. 点击底部输入框的环境选择器，切换为 **`Remote`**（Google 云端隔离沙盒，不需要开电脑）。
 2. 点击项目选择器 → 连接 GitHub（首次需 OAuth 授权一次）→ 选中仓库 **`BoyinZheng/diet-agent`**，分支选 **`main`**。
 3. 权限预设建议选 **`Turbo`**（自动写 CSV 和 `git push`，不用每吃一顿饭都手动点“同意”）。
-4. **（可选）开启原图私有归档**：在手机 App `Settings > Plugins > Remote Plugins` 或网页端 `antigravity.google.com` 左侧 `Plugins > Marketplace` 启用官方 **Google Drive** 插件并完成一次 OAuth 授权（新开云端对话生效）。之后发出的餐食照、营养成分表和体脂截图会在记账推送后自动归档到你私人 Drive 的 `DietAgent/YYYY-MM/`，公开 GitHub 仓库继续保持零原图；如需省去根目录检索，还可在云端项目环境变量中可选配置 `DIET_DRIVE_ROOT_ID`。
+4. **（可选）开启原图私有归档**：在手机 App `Settings > Plugins > Remote Plugins` 或网页端 `antigravity.google.com` 左侧 `Plugins > Marketplace` 启用官方 **Google Drive** 插件并完成一次 OAuth 授权（新开云端对话生效）。当云端环境可读取原图且目标目录校验为本人私有时，餐食照、营养成分表和体脂截图会在记账推送后自动归档到你私人 Drive 的 `DietAgent/YYYY-MM/`（归档异常或超时会自动降级跳过，不阻塞记账；公开 GitHub 仓库继续保持零原图）。如需省去根目录检索，还可在云端项目环境变量中可选配置私有根目录 ID `DIET_DRIVE_ROOT_ID`。
 
 ## 第 3 步：日常 3 种用法（直接发图或打字）
 

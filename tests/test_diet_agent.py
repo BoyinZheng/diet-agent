@@ -813,55 +813,78 @@ class DietAgentTests(unittest.TestCase):
         self.assertTrue(json.loads(results[2].stdout)["ok"])
         self.assertEqual(len(json.loads(results[3].stdout)["results"]), 3)
 
+    @staticmethod
+    def _private_folder_info(fid: str, name: str, parent: str = "root", **overrides) -> dict:
+        info = {
+            "id": fid,
+            "name": name,
+            "mimeType": archive_media.FOLDER_MIME,
+            "parents": [parent],
+            "shared": False,
+            "trashed": False,
+            "owners": [{"me": True, "permissionId": "owner_perm_1"}],
+            "permissions": [{"id": "owner_perm_1", "role": "owner", "type": "user"}],
+        }
+        info.update(overrides)
+        return info
+
     def test_archive_media_magic_bytes_dedupe_mixed_batch_and_cross_month(self):
-        # JPEG bytes disguised with a .png filename (real Remote Agent upload behavior)
+        # Strictly magic-byte detection; placeholder .png suffix on non-image must fail
         jpg_bytes = b"\xff\xd8\xff\xdb\x00\x43\x00" + b"meal-photo-bytes"
         png_bytes = b"\x89PNG\r\n\x1a\n" + b"label-photo-bytes"
         webp_bytes = b"RIFF\x18\x00\x00\x00WEBP" + b"body-photo-bytes"
         heic_bytes = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"
-        self.assertEqual(archive_media.detect_image_format(jpg_bytes, ".png"), (".jpg", "image/jpeg"))
-        self.assertEqual(archive_media.detect_image_format(png_bytes, ".jpg"), (".png", "image/png"))
-        self.assertEqual(archive_media.detect_image_format(webp_bytes, ""), (".webp", "image/webp"))
-        self.assertEqual(archive_media.detect_image_format(heic_bytes, ".bin"), (".heic", "image/heic"))
-        with self.assertRaisesRegex(ValueError, "空"):
-            archive_media.detect_image_format(b"", ".jpg")
-        with self.assertRaisesRegex(ValueError, "无法识别"):
-            archive_media.detect_image_format(b"plain text", ".txt")
+        self.assertEqual(archive_media.detect_image_format(jpg_bytes), (".jpg", "image/jpeg"))
+        self.assertEqual(archive_media.detect_image_format(png_bytes), (".png", "image/png"))
+        self.assertEqual(archive_media.detect_image_format(webp_bytes), (".webp", "image/webp"))
+        self.assertEqual(archive_media.detect_image_format(heic_bytes), (".heic", "image/heic"))
+        with self.assertRaises(archive_media.ArchiveError) as empty_ctx:
+            archive_media.detect_image_format(b"")
+        self.assertEqual(empty_ctx.exception.code, "EMPTY_FILE")
+        with self.assertRaises(archive_media.ArchiveError) as bad_ctx:
+            archive_media.detect_image_format(b"plain text disguised as png")
+        self.assertEqual(bad_ctx.exception.code, "UNSUPPORTED_FORMAT")
 
-        p_meal = self.root / "image.png"
+        p_meal = self.root / "image.png"  # JPEG bytes under .png upload placeholder name
         p_label = self.root / "label.dat"
         p_body = self.root / "tanita.bin"
+        p_fake = self.root / "corrupt.png"
         p_meal.write_bytes(jpg_bytes)
         p_label.write_bytes(png_bytes)
         p_body.write_bytes(webp_bytes)
+        p_fake.write_bytes(b"not an image at all")
 
         calls: list[list[str]] = []
-        folders: dict[tuple[str, str], list[dict[str, str]]] = {}
-        files_by_folder: dict[str, list[dict[str, str]]] = {}
+        folders: dict[tuple[str, str], list[dict]] = {}
+        folder_infos: dict[str, dict] = {}
+        files_by_folder: dict[str, list[dict]] = {}
         staged_parents: list[Path] = []
-        next_id = iter(f"id_{i}" for i in range(1, 50))
+        next_id = iter(f"drv_id_{i}" for i in range(1, 50))
 
         def fake_run(cmd, **_kwargs):
             args = cmd[1:]
             calls.append(args)
             if args[:2] == ["readonly", "search"]:
                 parent = args[args.index("--parent-id") + 1]
-                if "--name-exact" in args:
-                    name = args[args.index("--name-exact") + 1]
-                    return subprocess.CompletedProcess(
-                        cmd, 0, json.dumps(folders.get((parent, name), [])), ""
-                    )
-                token = args[args.index("--name-contains") + 1]
-                found = [
-                    f for f in files_by_folder.get(parent, []) if token in f["name"]
-                ]
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(found), "")
+                name = args[args.index("--name-exact") + 1]
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps(folders.get((parent, name), [])), ""
+                )
+            if args[:2] == ["readonly", "info"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps(folder_infos[args[2]]), ""
+                )
+            if args[:2] == ["readonly", "ls"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps(files_by_folder.get(args[2], [])), ""
+                )
             if args[:2] == ["mutate", "mkdir"]:
                 name = args[2]
                 parent = args[args.index("--parent") + 1] if "--parent" in args else "root"
                 fid = next(next_id)
                 entry = {"id": fid, "name": name, "mimeType": archive_media.FOLDER_MIME}
                 folders.setdefault((parent, name), []).append(entry)
+                folder_infos[fid] = self._private_folder_info(fid, name, parent)
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(entry), "")
             if args[:2] == ["mutate", "upload"]:
                 staged = Path(args[2])
@@ -878,119 +901,485 @@ class DietAgentTests(unittest.TestCase):
         items = [
             {"path": str(p_meal), "kind": "lunch", "date": "2026-12-30", "time": "12:15"},
             {"path": str(p_label), "kind": "label", "date": "2026-12-30", "time": "12:15"},
-            # Same-batch duplicate of p_meal with slightly later minute -> skipped before Drive call
+            # Same-batch duplicate of p_meal at a later minute -> skipped via full SHA-256
             {"path": str(p_meal), "kind": "lunch", "date": "2026-12-30", "time": "12:17"},
             # Cross-month backfill
             {"path": str(p_body), "kind": "body", "date": "2026-11-30", "time": "08:05"},
+            # Disguised non-image .png -> fails local magic-byte validation without affecting valid items
+            {"path": str(p_fake), "kind": "snack", "date": "2026-12-30", "time": "15:00"},
         ]
-        with patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+        env_clean = {k: v for k, v in archive_media.os.environ.items() if k != "DIET_DRIVE_ROOT_ID"}
+        with patch.dict(archive_media.os.environ, env_clean, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=fake_run):
-            code, out, err = self.invoke(
-                archive_media, ["--items-json", json.dumps(items)]
-            )
-        self.assertEqual(code, 0, err)
+            code, out, err = self.invoke(archive_media, ["--items-json", json.dumps(items)])
+        self.assertEqual(code, 1, err)
         res = json.loads(out)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["summary"], {"total": 4, "uploaded": 3, "duplicate_skipped": 1, "dry_run": 0, "failed": 0})
-        self.assertTrue(res["results"][0]["drive_path"].startswith("DietAgent/2026-12/2026-12-30_1215_lunch_"))
-        self.assertTrue(res["results"][0]["drive_path"].endswith(".jpg"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(
+            res["summary"],
+            {"total": 5, "uploaded": 3, "duplicate_skipped": 1, "dry_run": 0, "unknown": 0, "failed": 1},
+        )
+        self.assertRegex(
+            res["results"][0]["drive_path"],
+            r"^DietAgent/2026-12/2026-12-30_1215_lunch_[0-9a-f]{16}\.jpg$",
+        )
         self.assertEqual(res["results"][0]["detected_mime"], "image/jpeg")
         self.assertTrue(res["results"][1]["drive_path"].endswith(".png"))
         self.assertEqual(res["results"][2]["status"], "duplicate_skipped")
         self.assertEqual(res["results"][2]["drive_path"], res["results"][0]["drive_path"])
         self.assertTrue(res["results"][3]["drive_path"].startswith("DietAgent/2026-11/2026-11-30_0805_body_"))
         self.assertTrue(res["results"][3]["drive_path"].endswith(".webp"))
+        self.assertEqual(res["results"][4]["error_code"], "UNSUPPORTED_FORMAT")
         # Output never leaks Drive folder/file IDs or URLs
-        self.assertNotIn("id_1", out)
+        self.assertNotIn("drv_id_", out)
         self.assertNotIn("drive.google.com", out)
-        # Month lookup was reused once for 2026-12 (1 root search + 2 month searches total)
-        month_searches = [c for c in calls if c[:2] == ["readonly", "search"] and "--name-exact" in c]
-        self.assertEqual(len(month_searches), 3)
+        # Month listing via readonly ls happened once per touched month (2026-12 and 2026-11)
+        ls_calls = [c for c in calls if c[:2] == ["readonly", "ls"]]
+        self.assertEqual(len(ls_calls), 2)
         # Staging happened strictly outside the Git repository and temp dirs were cleaned up
         for sp in staged_parents:
             self.assertFalse(sp.is_relative_to(ROOT.resolve()))
             self.assertFalse(sp.exists())
 
-        # Re-running in a new session with a later timestamp deduplicates via Drive hash search
-        with patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
-             patch.object(archive_media.subprocess, "run", side_effect=fake_run):
-            code2, out2, _ = self.invoke(
-                archive_media, ["--kind", "lunch", "--date", "2026-12-30", "--time", "12:25", str(p_meal)]
-            )
-        self.assertEqual(code2, 0)
-        res2 = json.loads(out2)
-        self.assertEqual(res2["summary"]["duplicate_skipped"], 1)
-        self.assertEqual(res2["results"][0]["drive_path"], res["results"][0]["drive_path"])
+        # Inject a same-hash non-image file and a legacy 8-char archived image into 2026-12
+        dec_id = folders[(folders[("root", "DietAgent")][0]["id"], "2026-12")][0]["id"]
+        other_jpg = b"\xff\xd8\xff\xe0" + b"unique-photo-with-txt-collision"
+        other_path = self.root / "other.jpg"
+        other_path.write_bytes(other_jpg)
+        other_h16 = archive_media.hashlib.sha256(other_jpg).hexdigest()[:16]
+        legacy_jpg = b"\xff\xd8\xff\xe0" + b"legacy-8char-photo"
+        legacy_path = self.root / "legacy.jpg"
+        legacy_path.write_bytes(legacy_jpg)
+        legacy_h8 = archive_media.hashlib.sha256(legacy_jpg).hexdigest()[:8]
+        files_by_folder[dec_id].extend(
+            [
+                {"id": "txt_1", "name": f"notes_{other_h16}.txt", "mimeType": "text/plain"},
+                {
+                    "id": "leg_1",
+                    "name": f"2026-12-29_0900_breakfast_{legacy_h8}.jpg",
+                    "mimeType": "image/jpeg",
+                },
+            ]
+        )
 
-    def test_archive_media_duplicate_folders_missing_cli_retry_and_root_id(self):
+        # Cross-session re-run at a different minute:
+        # - p_meal deduplicates via full readonly ls (no prefix-search bug!)
+        # - legacy_path deduplicates against legacy 8-char archive name
+        # - other_path is NOT falsely skipped by notes_<hash>.txt
+        items2 = [
+            {"path": str(p_meal), "kind": "lunch", "date": "2026-12-30", "time": "12:25"},
+            {"path": str(legacy_path), "kind": "breakfast", "date": "2026-12-30", "time": "09:10"},
+            {"path": str(other_path), "kind": "dinner", "date": "2026-12-30", "time": "19:00"},
+        ]
+        with patch.dict(archive_media.os.environ, env_clean, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=fake_run):
+            code2, out2, err2 = self.invoke(archive_media, ["--items-json", json.dumps(items2)])
+        self.assertEqual(code2, 0, err2)
+        res2 = json.loads(out2)
+        self.assertEqual(res2["summary"]["duplicate_skipped"], 2)
+        self.assertEqual(res2["summary"]["uploaded"], 1)
+        self.assertEqual(res2["results"][0]["drive_path"], res["results"][0]["drive_path"])
+        self.assertEqual(
+            res2["results"][1]["drive_path"],
+            f"DietAgent/2026-12/2026-12-29_0900_breakfast_{legacy_h8}.jpg",
+        )
+        self.assertEqual(res2["results"][2]["status"], "uploaded")
+
+    def test_archive_media_privacy_malformed_concurrency_timeout_and_sanitization(self):
         img = self.root / "pic.jpg"
         img.write_bytes(b"\xff\xd8\xff\xe0" + b"abc")
+        img2 = self.root / "pic2.jpg"
+        img2.write_bytes(b"\xff\xd8\xff\xe0" + b"def")
+        env_clean = {k: v for k, v in archive_media.os.environ.items() if k != "DIET_DRIVE_ROOT_ID"}
 
-        # 1. Dry-run succeeds without touching gdrive
-        code, out, _ = self.invoke(archive_media, ["--kind", "dinner", "--dry-run", str(img)])
+        # 1. Dry-run never invokes subprocess.run
+        with patch.dict(archive_media.os.environ, env_clean, clear=True), \
+             patch.object(archive_media.subprocess, "run") as mocked_run:
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", "--dry-run", str(img)])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["results"][0]["status"], "dry_run")
+        self.assertEqual(mocked_run.call_count, 0)
 
-        # 2. Missing gdrive CLI fails cleanly with structured JSON
-        with patch.object(archive_media.shutil, "which", return_value=None):
+        # 2. Missing gdrive CLI fails cleanly with controlled error code
+        with patch.dict(archive_media.os.environ, env_clean, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value=None):
             code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
         self.assertEqual(code, 1)
-        self.assertIn("未找到 gdrive CLI", json.loads(out)["results"][0]["error"])
+        self.assertEqual(json.loads(out)["results"][0]["error_code"], "CLI_NOT_FOUND")
 
-        # 3. Duplicate root folders abort safely without uploading
-        dup_roots = [
-            {"id": "r1", "name": "DietAgent", "mimeType": archive_media.FOLDER_MIME},
-            {"id": "r2", "name": "DietAgent", "mimeType": archive_media.FOLDER_MIME},
-        ]
-        with patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
-             patch.object(
-                 archive_media.subprocess,
-                 "run",
-                 return_value=subprocess.CompletedProcess(["gdrive"], 0, json.dumps(dup_roots), ""),
-             ) as mocked:
-            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
-        self.assertEqual(code, 1)
-        self.assertIn("同名文件夹", json.loads(out)["results"][0]["error"])
-        self.assertEqual(mocked.call_count, 1)
+        # 3. Privacy checks reject shared folder, non-owner permission, trashed folder, wrong parent
+        root_info_shared = self._private_folder_info("r_shared", "DietAgent", shared=True)
+        root_info_anyone = self._private_folder_info(
+            "r_any",
+            "DietAgent",
+            permissions=[
+                {"id": "owner_perm_1", "role": "owner", "type": "user"},
+                {"id": "anyoneWithLink", "role": "reader", "type": "anyone"},
+            ],
+        )
+        root_info_trashed = self._private_folder_info("r_trash", "DietAgent", trashed=True)
+        root_info_not_folder = self._private_folder_info("r_pdf", "DietAgent", mimeType="application/pdf")
+        for bad_id, bad_info, expected_code in (
+            ("r_shared", root_info_shared, "FOLDER_NOT_PRIVATE"),
+            ("r_any", root_info_anyone, "FOLDER_NOT_PRIVATE"),
+            ("r_trash", root_info_trashed, "FOLDER_TRASHED"),
+            ("r_pdf", root_info_not_folder, "INVALID_FOLDER"),
+        ):
+            with self.subTest(bad_id=bad_id), \
+                 patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": bad_id}, clear=True), \
+                 patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+                 patch.object(
+                     archive_media.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess(["gdrive"], 0, json.dumps(bad_info), ""),
+                 ) as mocked:
+                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["results"][0]["error_code"], expected_code)
+            self.assertEqual(mocked.call_count, 1)
 
-        # 4. Readonly retries once on transient token timeout; DIET_DRIVE_ROOT_ID skips root search;
-        #    mutate timeout is NOT blindly retried.
-        seq = [
-            subprocess.CompletedProcess(["gdrive"], 1, "", "context deadline exceeded"),
+        # Wrong parent on month folder is rejected before listing or uploading
+        root_ok = self._private_folder_info("r_ok", "DietAgent")
+        bad_parent_month = self._private_folder_info("m_wrong", "2026-12", parent="other_root")
+        wrong_parent_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
             subprocess.CompletedProcess(
-                ["gdrive"], 0, json.dumps([{"id": "m1", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
+                ["gdrive"], 0, json.dumps([{"id": "m_wrong", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
             ),
-            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
-            subprocess.TimeoutExpired(["gdrive", "mutate", "upload"], 5),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(bad_parent_month), ""),
         ]
-        with patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
-             patch.object(archive_media.subprocess, "run", side_effect=seq) as mocked:
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=wrong_parent_seq) as mocked:
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["results"][0]["error_code"], "INVALID_FOLDER")
+        self.assertEqual(mocked.call_count, 3)
+
+        # 4. Malformed search/ls responses (null, empty, {}, [{}], bad JSON) never trigger mkdir or upload
+        for raw_bad in ("null", "", "{}", "[{}]", "{bad json"):
+            with self.subTest(raw_bad=raw_bad), \
+                 patch.dict(archive_media.os.environ, env_clean, clear=True), \
+                 patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+                 patch.object(
+                     archive_media.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess(["gdrive"], 0, raw_bad, ""),
+                 ) as mocked:
+                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["results"][0]["error_code"], "INVALID_RESPONSE")
+            self.assertEqual(mocked.call_count, 1)
+
+        # 5. Post-mkdir concurrent duplicate month folder aborts safely with zero uploads
+        dup_months = [
+            {"id": "m1", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME},
+            {"id": "m2", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME},
+        ]
+        conc_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),  # info root
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),  # search month -> empty
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(dup_months[0]), ""),  # mkdir -> m1
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(dup_months), ""),  # post-mkdir search -> 2!
+        ]
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=conc_seq) as mocked:
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["results"][0]["error_code"], "DUPLICATE_FOLDER")
+        self.assertEqual(mocked.call_count, 4)
+
+        # 6. Same-batch duplicate where first upload times out -> upload called ONCE, both marked unknown
+        month_ok = self._private_folder_info("m_ok", "2026-12", parent="r_ok")
+        timeout_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),  # info root
+            subprocess.CompletedProcess(["gdrive"], 1, "", "context deadline exceeded"),  # transient month search
+            subprocess.CompletedProcess(
+                ["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
+            ),  # retry month search succeeds
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),  # info month
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),  # ls month -> empty
+            subprocess.TimeoutExpired(["gdrive", "mutate", "upload"], 5),  # first upload times out
+        ]
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=timeout_seq) as mocked:
             code, out, _ = self.invoke(
-                archive_media, ["--kind", "dinner", "--root-id", "fixed_root", "--timeout", "5", str(img)]
+                archive_media, ["--kind", "dinner", "--timeout", "5", "--budget", "15", str(img), str(img)]
             )
         self.assertEqual(code, 1)
-        self.assertIn("超时", json.loads(out)["results"][0]["error"])
-        # Exactly 4 calls: 1 failed month search + 1 retry + 1 hash search + 1 upload (no upload retry)
-        self.assertEqual(mocked.call_count, 4)
-        self.assertEqual(mocked.call_args_list[0].args[0][1:5], ["readonly", "search", "--parent-id", "fixed_root"])
+        res = json.loads(out)
+        self.assertEqual(res["summary"]["unknown"], 2)
+        self.assertEqual(res["results"][0]["error_code"], "UPLOAD_TIMEOUT_UNKNOWN")
+        self.assertEqual(res["results"][1]["error_code"], "DUPLICATE_OF_UNKNOWN_UPLOAD")
+        self.assertEqual(mocked.call_count, 6)
 
-        # 5. Plain-text mutate mkdir & mutate upload output still resolves folder via readonly search
-        plain_seq = [
-            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),  # search month -> empty
-            subprocess.CompletedProcess(["gdrive"], 0, "Created folder 2026-12\n", ""),  # plain-text mkdir
-            subprocess.CompletedProcess(
-                ["gdrive"], 0, json.dumps([{"id": "m2", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
-            ),  # fallback search month -> m2
-            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),  # hash dedupe search -> empty
-            subprocess.CompletedProcess(["gdrive"], 0, "Uploaded file ok\n", ""),  # plain-text upload
+        # 7. CLI stderr containing fake Drive ID/URL is NEVER echoed; RATE_LIMITED short-circuits batch
+        leaky_err = "googleapi: Error 403: rateLimitExceeded on https://drive.google.com/folders/SECRET_FOLDER_XYZ"
+        rate_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+            subprocess.CompletedProcess(["gdrive"], 1, "", leaky_err),
         ]
-        with patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=rate_seq) as mocked:
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img), str(img2)])
+        self.assertEqual(code, 1)
+        self.assertNotIn("SECRET_FOLDER_XYZ", out)
+        self.assertNotIn("drive.google.com", out)
+        res_rate = json.loads(out)
+        self.assertEqual(res_rate["results"][0]["error_code"], "RATE_LIMITED")
+        self.assertEqual(res_rate["results"][1]["error_code"], "RATE_LIMITED")
+        # Second item short-circuited without calling gdrive again
+        self.assertEqual(mocked.call_count, 5)
+
+        # 8. Plain-text mutate mkdir & mutate upload succeed; exit-0 error JSON fails; in-repo temp rejected
+        plain_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "Created folder 2026-12\n", ""),
+            subprocess.CompletedProcess(
+                ["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""
+            ),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "Uploaded file ok\n", ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"error": "failed silently"}), ""),
+        ]
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
              patch.object(archive_media.subprocess, "run", side_effect=plain_seq):
-            code, out, err = self.invoke(
-                archive_media, ["--kind", "dinner", "--root-id", "fixed_root", str(img)]
-            )
+            code, out, err = self.invoke(archive_media, ["--kind", "dinner", str(img), str(img2)])
+        self.assertEqual(code, 1, err)
+        res_plain = json.loads(out)
+        self.assertEqual(res_plain["results"][0]["status"], "uploaded")
+        self.assertEqual(res_plain["results"][1]["error_code"], "GDRIVE_ERROR")
+
+        # 9. In-repo staging path is rejected before any image bytes are written (end-to-end via upload_bytes)
+        in_repo_dir = ROOT / ".tmp_forbidden_stage_test"
+        with patch.object(archive_media.tempfile, "mkdtemp", return_value=str(in_repo_dir)), \
+             patch.object(archive_media.shutil, "rmtree") as mocked_rmtree, \
+             patch.object(archive_media.subprocess, "run") as mocked_upload:
+            with self.assertRaises(archive_media.ArchiveError) as repo_ctx:
+                archive_media.upload_bytes(
+                    b"\xff\xd8\xff\xe0abc", "2026-12-30_1200_lunch_0123456789abcdef.jpg", "m_ok", "image/jpeg",
+                    timeout=5, deadline=None,
+                )
+        self.assertEqual(repo_ctx.exception.code, "STAGING_IN_REPO")
+        self.assertFalse(in_repo_dir.exists())
+        self.assertEqual(mocked_upload.call_count, 0)
+        self.assertEqual(mocked_rmtree.call_count, 1)
+
+    def test_archive_media_round2_hardening_regressions(self):
+        img1 = self.root / "p1.jpg"
+        img2 = self.root / "p2.jpg"
+        img3 = self.root / "p3.jpg"
+        img1.write_bytes(b"\xff\xd8\xff\xe0" + b"img-one")
+        img2.write_bytes(b"\xff\xd8\xff\xe0" + b"img-two")
+        img3.write_bytes(b"\xff\xd8\xff\xe0" + b"img-three")
+        env_clean = {k: v for k, v in archive_media.os.environ.items() if k != "DIET_DRIVE_ROOT_ID"}
+        root_ok = self._private_folder_info("r_ok", "DietAgent")
+        month_ok = self._private_folder_info("m_ok", "2026-12", parent="r_ok")
+
+        # 1. Missing owner permissionId, missing perm id, multiple owners, and wrong root name on DIET_DRIVE_ROOT_ID
+        bad_roots = [
+            ("missing_owner_pid", self._private_folder_info("r1", "DietAgent", owners=[{"me": True}]), "FOLDER_NOT_PRIVATE"),
+            (
+                "missing_both_pids",
+                self._private_folder_info(
+                    "r2", "DietAgent", owners=[{"me": True}], permissions=[{"role": "owner", "type": "user"}]
+                ),
+                "FOLDER_NOT_PRIVATE",
+            ),
+            (
+                "two_owners",
+                self._private_folder_info(
+                    "r3", "DietAgent", owners=[{"me": True, "permissionId": "owner_perm_1"}, {"me": True, "permissionId": "p2"}]
+                ),
+                "FOLDER_NOT_PRIVATE",
+            ),
+            ("wrong_root_name", self._private_folder_info("r4", "OtherArchive"), "INVALID_FOLDER"),
+        ]
+        for label, info, expected_code in bad_roots:
+            with self.subTest(case=label), \
+                 patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": info["id"]}, clear=True), \
+                 patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+                 patch.object(
+                     archive_media.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess(["gdrive"], 0, json.dumps(info), ""),
+                 ) as mocked:
+                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["results"][0]["error_code"], expected_code)
+            self.assertEqual(mocked.call_count, 1)
+
+        # 2. Permissions fallback via `readonly permissions` (both pass when private and reject when extra share)
+        root_no_perms = {k: v for k, v in root_ok.items() if k != "permissions"}
+        fallback_ok_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_no_perms), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "owner_perm_1", "role": "owner", "type": "user"}]), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f1"}), ""),
+        ]
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=fallback_ok_seq):
+            code, out, err = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["summary"]["uploaded"], 1)
+
+        fallback_shared_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_no_perms), ""),
+            subprocess.CompletedProcess(
+                ["gdrive"], 0, json.dumps([
+                    {"id": "owner_perm_1", "role": "owner", "type": "user"},
+                    {"id": "other_user", "role": "reader", "type": "user"},
+                ]), ""
+            ),
+        ]
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=fallback_shared_seq) as mocked:
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["results"][0]["error_code"], "FOLDER_NOT_PRIVATE")
+        self.assertEqual(mocked.call_count, 2)
+
+        # 3. Malformed month `readonly ls` response never uploads
+        for bad_ls in ("null", "{}", "[{}]", "{invalid"):
+            ls_seq = [
+                subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
+                subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""),
+                subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),
+                subprocess.CompletedProcess(["gdrive"], 0, bad_ls, ""),
+            ]
+            with self.subTest(bad_ls=bad_ls), \
+                 patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+                 patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+                 patch.object(archive_media.subprocess, "run", side_effect=ls_seq) as mocked:
+                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["results"][0]["error_code"], "INVALID_RESPONSE")
+            self.assertEqual(mocked.call_count, 4)
+
+        # 4. Post-mkdir unique ID mismatch aborts cleanly
+        mismatch_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "m_created"}), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "m_different", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""),
+        ]
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.subprocess, "run", side_effect=mismatch_seq) as mocked:
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["results"][0]["error_code"], "DUPLICATE_FOLDER")
+        self.assertEqual(mocked.call_count, 4)
+
+        # 5. Exit-0 JSON error payloads preserve TIMEOUT unknown dedupe, RATE_LIMITED and AUTH_FAILED short-circuit
+        json_err_cases = [
+            ("timeout", {"error": "context deadline exceeded"}, [img1, img1], ["unknown", "unknown"], ["UPLOAD_TIMEOUT_UNKNOWN", "DUPLICATE_OF_UNKNOWN_UPLOAD"]),
+            ("grpc_deadline", {"error": {"status": "DEADLINE_EXCEEDED"}}, [img1, img1], ["unknown", "unknown"], ["UPLOAD_TIMEOUT_UNKNOWN", "DUPLICATE_OF_UNKNOWN_UPLOAD"]),
+            ("rate", {"error": "rateLimitExceeded"}, [img1, img2], ["failed", "failed"], ["RATE_LIMITED", "RATE_LIMITED"]),
+            ("auth", {"error": "needs authentication"}, [img1, img2], ["failed", "failed"], ["AUTH_FAILED", "AUTH_FAILED"]),
+        ]
+        for label, err_payload, paths, statuses, codes in json_err_cases:
+            seq = [
+                subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
+                subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""),
+                subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),
+                subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+                subprocess.CompletedProcess(["gdrive"], 0, json.dumps(err_payload), ""),
+            ]
+            with self.subTest(json_err=label), \
+                 patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+                 patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+                 patch.object(archive_media.subprocess, "run", side_effect=seq) as mocked:
+                code, out, _ = self.invoke(archive_media, ["--kind", "dinner", *[str(p) for p in paths]])
+            self.assertEqual(code, 1)
+            res = json.loads(out)
+            self.assertEqual([r["status"] for r in res["results"]], statuses)
+            self.assertEqual([r["error_code"] for r in res["results"]], codes)
+            # Upload called strictly once; second item either marked unknown or short-circuited
+            self.assertEqual(mocked.call_count, 5)
+
+        # 6. Staging OSError on item 2 preserves item 1 uploaded & item 3 uploaded with full summary/results
+        stage_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f1"}), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f3"}), ""),
+        ]
+        real_mkdtemp = archive_media.tempfile.mkdtemp
+        mk_calls = {"n": 0}
+
+        def flaky_mkdtemp(*a, **kw):
+            mk_calls["n"] += 1
+            if mk_calls["n"] == 2:
+                raise OSError("No space left on device")
+            return real_mkdtemp(*a, **kw)
+
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.tempfile, "mkdtemp", side_effect=flaky_mkdtemp), \
+             patch.object(archive_media.subprocess, "run", side_effect=stage_seq):
+            code, out, err = self.invoke(archive_media, ["--kind", "dinner", str(img1), str(img2), str(img3)])
+        self.assertEqual(code, 1, err)
+        res_stage = json.loads(out)
+        self.assertEqual(res_stage["summary"], {"total": 3, "uploaded": 2, "duplicate_skipped": 0, "dry_run": 0, "unknown": 0, "failed": 1})
+        self.assertEqual([r["status"] for r in res_stage["results"]], ["uploaded", "failed", "uploaded"])
+        self.assertEqual(res_stage["results"][1]["error_code"], "STAGING_FAILED")
+
+        # 7. Cleanup errors never lose uploaded or unknown status
+        # (rmtree is invoked with ignore_errors=True; verify both uploaded and timeout preserve results)
+        cleanup_seq = [
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(root_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps([{"id": "m_ok", "name": "2026-12", "mimeType": archive_media.FOLDER_MIME}]), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps(month_ok), ""),
+            subprocess.CompletedProcess(["gdrive"], 0, "[]", ""),
+            subprocess.CompletedProcess(["gdrive"], 0, json.dumps({"id": "f1"}), ""),
+            subprocess.TimeoutExpired(["gdrive", "mutate", "upload"], 5),
+        ]
+        real_rmtree = archive_media.shutil.rmtree
+        rmtree_flags: list[bool] = []
+
+        def spy_rmtree(path, *a, **kw):
+            rmtree_flags.append(bool(kw.get("ignore_errors")))
+            return real_rmtree(path, *a, **kw)
+
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.shutil, "rmtree", side_effect=spy_rmtree), \
+             patch.object(archive_media.subprocess, "run", side_effect=cleanup_seq):
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", str(img1), str(img2)])
+        self.assertEqual(code, 1)
+        res_clean = json.loads(out)
+        self.assertEqual([r["status"] for r in res_clean["results"]], ["uploaded", "unknown"])
+        self.assertEqual(rmtree_flags, [True, True])
+
+        # 8. Total batch budget covers preprocessing and stops Drive uploads when exhausted
+        t_values = iter([100.0, 100.0, 116.0, 116.0])
+        with patch.dict(archive_media.os.environ, {**env_clean, "DIET_DRIVE_ROOT_ID": "r_ok"}, clear=True), \
+             patch.object(archive_media.shutil, "which", return_value="/usr/bin/gdrive"), \
+             patch.object(archive_media.time, "monotonic", side_effect=lambda: next(t_values, 120.0)), \
+             patch.object(archive_media.subprocess, "run") as mocked:
+            code, out, _ = self.invoke(archive_media, ["--kind", "dinner", "--budget", "15", str(img1), str(img2)])
+        self.assertEqual(code, 1)
+        res_budget = json.loads(out)
+        self.assertEqual([r["error_code"] for r in res_budget["results"]], ["BUDGET_EXCEEDED", "BUDGET_EXCEEDED"])
+        self.assertEqual(mocked.call_count, 0)
 
 
 if __name__ == "__main__":
