@@ -17,6 +17,14 @@ description: 三级权威查表、拍照拆解中餐、自动记录饮食/训练
 
 ---
 
+## Git 同步与推送规范（所有工作流通用）
+
+1. **操作前先同步**：执行查表、记账、修正、体态、训练或复盘脚本前，先运行 `git pull --rebase origin main`，确保当前工作区同步到远端最新 `main`（避免旧云端会话或本地副本基于过期数据读写）。
+2. **精准暂存并推送**：写入完成后先运行 `git status --short` 确认无图片或隐私文件，再仅暂存本次变更的具体文件（如 `git add -- data/meals/2026-12.csv`，禁止整目录 `git add data/`、`config/`），提交并执行 `git push origin main`。
+3. **推送冲突处理**：若 `git push` 因远端已有新提交被拒，先运行 `git pull --rebase origin main` 再重推；若 CSV 出现冲突，必须合并保留双方有效记录，严禁直接覆盖丢行。
+
+---
+
 ## 工作流 1：收到营养成分表 / 配料表照片
 
 1. 从照片读取每份或每 100g（/100ml）的能量、蛋白质、脂肪、碳水化合物、膳食纤维（若有）以及每勺/每份克重。
@@ -83,7 +91,7 @@ python .agents/skills/diet-logger/scripts/log_meal.py --meal-type lunch --items-
 
 ### 第 4 步：立即提交并推送 GitHub
 
-先运行 git status --short 检查改动，再按实际变更精确暂存，例如 git add -- data/my_foods.csv；确认没有图片后提交并推送到远端 main。不要用整目录 git add data/ config/。
+按顶部「Git 同步与推送规范」执行：先运行 `git status --short` 检查改动并确认没有图片，再按实际变更精确暂存（例如 `git add -- data/meals/2026-12.csv`），提交并推送到远端 `main`（若推送被拒则先 `git pull --rebase origin main` 再推）。禁止整目录 `git add data/ config/`。
 
 ### 第 5 步：按手机端友好结构输出回复
 
