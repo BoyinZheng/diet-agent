@@ -20,3 +20,4 @@ date,time,meal_type,food_name,grams,calories_kcal,protein_g,fat_g,carbs_g,fiber_
 2027-01-01,19:13,dinner,杏鲍菇,50.0,17.5,0.7,0.1,4.2,1.1,tier2_cfcd,鸡煲内蘑菇约50g(CFCD 051051)
 2027-01-01,19:13,dinner,娃娃菜,75.0,9.8,1.4,0.2,1.8,0.9,tier2_cfcd,鲍汁香滑娃娃菜约5夹(CFCD 045123，纤维按USDA大白菜1.2g/100g补正)
 2027-01-01,19:13,dinner,芹菜（茎）,25.0,3.2,0.1,0.1,0.8,0.4,tier2_cfcd,鸡煲配菜芹菜茎少量约25g(CFCD 045331，纤维按USDA 1.6g/100g补正)
+2027-01-02,00:50,snack,本真蓝莓干,18.0,62.5,0.4,0.4,14.2,1.1,tier1_personal,1小包(18g)，含糖约11.4g，纤维按库内6.0g/100g计
